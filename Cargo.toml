@@ -1,0 +1,9 @@
+[package]
+name = "yarpneuro-installer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui-kit = "0.10.0"
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
