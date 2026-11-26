@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     env, fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -16,21 +17,150 @@ use super::credentials::{
     refuse_symlink, restore_files, write_helper, write_private,
 };
 
-const DEFAULT_MODEL: &str = "openai/gpt-6.1-terra";
-const DEFAULT_MODELS: &[&str] = &[
-    "openai/gpt-6.1-terra",
-    "openai/gpt-6.1-sol",
-    "openai/gpt-6-astra",
-    "openai/gpt-6-sol",
-    "openai/gpt-6-luna",
-    "openai/gpt-5.6-sol",
-    "openai/gpt-5.6-terra",
-    "openai/gpt-5.6-luna",
-];
+const GATEWAY_BASE_URL: &str = "https://neuro.tfcp.ru/v1";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ModelType {
+    Luna,
+    Terra,
+    Sol,
+    Astra,
+}
+
+impl ModelType {
+    const ALL: [Self; 4] = [Self::Luna, Self::Terra, Self::Sol, Self::Astra];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Luna => 0,
+            Self::Terra => 1,
+            Self::Sol => 2,
+            Self::Astra => 3,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Luna => "Luna",
+            Self::Terra => "Terra",
+            Self::Sol => "Sol",
+            Self::Astra => "Astra",
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Engine {
     path: PathBuf,
+}
+
+fn fetch_gateway_model_ids(key: &str) -> Result<Vec<String>, String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|_| "не удалось подготовить запрос списка моделей YarpNeuro".to_string())?;
+    let response = client
+        .get(format!("{GATEWAY_BASE_URL}/models"))
+        .header("x-bf-vk", key)
+        .send()
+        .map_err(|_| "не удалось получить список моделей YarpNeuro".to_string())?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "YarpNeuro вернул HTTP {status} при получении списка моделей; проверьте API-ключ"
+        ));
+    }
+    let response: Value = response
+        .json()
+        .map_err(|_| "ответ списка моделей YarpNeuro имеет неизвестный формат".to_string())?;
+    let data = response
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "ответ /models не содержит списка моделей data".to_string())?;
+    let model_ids: Vec<_> = data
+        .iter()
+        .filter_map(|model| model.get("id").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+    if model_ids.is_empty() {
+        return Err("эндпоинт /models не вернул модели".into());
+    }
+    Ok(model_ids)
+}
+
+fn parse_model_slug(value: &str) -> Option<(ModelType, Vec<u64>)> {
+    let slug = value.strip_prefix("openai/").unwrap_or(value);
+    let slug = slug.strip_prefix("gpt-")?;
+    let (version, model_type) = slug.rsplit_once('-')?;
+    let model_type = match model_type {
+        "luna" => ModelType::Luna,
+        "terra" => ModelType::Terra,
+        "sol" => ModelType::Sol,
+        "astra" => ModelType::Astra,
+        _ => return None,
+    };
+    let version: Vec<u64> = version
+        .split('.')
+        .map(|part| {
+            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            part.parse().ok()
+        })
+        .collect::<Option<_>>()?;
+    if version.is_empty() {
+        return None;
+    }
+    Some((model_type, version))
+}
+
+fn compare_versions(left: &[u64], right: &[u64]) -> Ordering {
+    for index in 0..left.len().max(right.len()) {
+        let left_part = left.get(index).copied().unwrap_or_default();
+        let right_part = right.get(index).copied().unwrap_or_default();
+        match left_part.cmp(&right_part) {
+            Ordering::Equal => continue,
+            ordering => return ordering,
+        }
+    }
+    Ordering::Equal
+}
+
+fn latest_openai_models(model_ids: &[String]) -> Result<Vec<String>, String> {
+    let mut latest: [Option<(String, Vec<u64>)>; 4] = std::array::from_fn(|_| None);
+    for model_id in model_ids.iter().filter(|id| id.starts_with("openai/")) {
+        let Some((model_type, version)) = parse_model_slug(model_id) else {
+            continue;
+        };
+        let current = &mut latest[model_type.index()];
+        let is_newer = current
+            .as_ref()
+            .is_none_or(|(current_id, current_version)| {
+                compare_versions(&version, current_version).is_gt()
+                    || (compare_versions(&version, current_version).is_eq()
+                        && model_id < current_id)
+            });
+        if is_newer {
+            *current = Some((model_id.clone(), version));
+        }
+    }
+
+    ModelType::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(index, model_type)| {
+            latest[index]
+                .as_ref()
+                .map(|(model_id, _)| model_id.clone())
+                .ok_or_else(|| {
+                    format!(
+                        "в ответе /models не найдена OpenAI-модель типа {}",
+                        model_type.name()
+                    )
+                })
+        })
+        .collect()
 }
 
 pub fn configure(
@@ -106,24 +236,15 @@ fn configure_with_engine(
         .and_then(Value::as_object)
         .ok_or_else(|| "Codex вернул настройки в неподдерживаемом формате".to_string())?;
 
-    let explicit_model = env::var("YARPNEURO_MODEL")
-        .ok()
-        .filter(|value| !value.is_empty());
-    let previous_model = config.get("model").and_then(Value::as_str).filter(|_| {
-        matches!(
-            config.get("model_provider").and_then(Value::as_str),
-            Some("yarpneuro" | "bifrost")
-        )
-    });
-    let model = explicit_model
-        .as_deref()
-        .or(previous_model)
-        .unwrap_or(DEFAULT_MODEL)
-        .to_string();
-    if !valid_model_id(&model) {
-        return Err("имя модели содержит неподдерживаемые символы".into());
-    }
+    let gateway_model_ids = fetch_gateway_model_ids(key)?;
+    let requested = latest_openai_models(&gateway_model_ids)?;
+    let model = requested
+        .iter()
+        .find(|model| parse_model_slug(model).is_some_and(|(kind, _)| kind == ModelType::Terra))
+        .cloned()
+        .ok_or_else(|| "в ответе /models не найдена OpenAI-модель типа Terra".to_string())?;
 
+    let bundled_catalog = read_bundled_catalog(engine, check_home, check_work)?;
     let source_catalog = match config.get("model_catalog_json").and_then(Value::as_str) {
         Some(path) if !path.is_empty() => {
             let path = PathBuf::from(path);
@@ -140,15 +261,13 @@ fn configure_with_engine(
             fs::read(&path)
                 .map_err(|_| "не удалось прочитать текущий каталог моделей Codex".to_string())?
         }
-        _ => read_bundled_catalog(engine, check_home, check_work)?,
+        _ => bundled_catalog.clone(),
     };
     let catalog: Value = serde_json::from_slice(&source_catalog)
         .map_err(|_| "каталог моделей Codex содержит некорректный JSON".to_string())?;
-    let explicit_models = env::var("YARPNEURO_MODELS")
-        .ok()
-        .is_some_and(|value| !value.trim().is_empty());
-    let requested = requested_models(&model, explicit_models)?;
-    let (catalog, available_models) = configure_catalog(catalog, &requested, explicit_models)?;
+    let bundled_catalog: Value = serde_json::from_slice(&bundled_catalog)
+        .map_err(|_| "встроенный каталог моделей Codex содержит некорректный JSON".to_string())?;
+    let (catalog, available_models) = configure_catalog(catalog, &bundled_catalog, &requested)?;
     let catalog_path = codex_home.join(format!(
         "yarpneuro-desktop-models-{}.json",
         Uuid::new_v4().simple()
@@ -209,7 +328,7 @@ fn configure_with_engine(
         {"keyPath":"model_catalog_json","mergeStrategy":"replace","value":catalog_json_path},
         {"keyPath":"model_providers.yarpneuro","mergeStrategy":"replace","value":{
             "name":"YarpNeuro",
-            "base_url":"https://neuro.tfcp.ru/v1",
+            "base_url":GATEWAY_BASE_URL,
             "wire_api":"responses",
             "auth":{"command":auth_command,"args":auth_args}
         }}
@@ -529,9 +648,13 @@ fn read_bundled_catalog(
 
 fn configure_catalog(
     mut catalog: Value,
+    bundled_catalog: &Value,
     requested: &[String],
-    explicit: bool,
 ) -> Result<(Value, Vec<String>), String> {
+    let bundled_models = bundled_catalog
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "встроенный каталог Codex не содержит список моделей".to_string())?;
     let models = catalog
         .get_mut("models")
         .and_then(Value::as_array_mut)
@@ -554,26 +677,34 @@ fn configure_catalog(
     let mut aliases = Vec::new();
     let mut available = Vec::new();
     for candidate in requested {
+        let (model_type, version) = parse_model_slug(candidate)
+            .ok_or_else(|| format!("модель {candidate} имеет неизвестный тип или версию"))?;
         let base = candidate.strip_prefix("openai/").unwrap_or(&candidate);
-        let Some(template) = models.iter().find(|entry| {
-            entry.get("slug").and_then(Value::as_str) == Some(candidate.as_str())
-                || entry.get("slug").and_then(Value::as_str) == Some(base)
-        }) else {
-            if explicit || candidate == &requested[0] {
-                return Err(format!("модель {candidate} отсутствует в каталоге Codex"));
-            }
-            continue;
-        };
+        let template = models
+            .iter()
+            .find(|entry| {
+                entry.get("slug").and_then(Value::as_str) == Some(candidate.as_str())
+                    || entry.get("slug").and_then(Value::as_str) == Some(base)
+            })
+            .or_else(|| find_model_template(models, model_type))
+            .or_else(|| find_model_template(bundled_models, model_type))
+            .ok_or_else(|| {
+                format!(
+                    "в каталоге Codex нет шаблона для модели типа {}",
+                    model_type.name()
+                )
+            })?;
         let mut alias = template.clone();
         alias["slug"] = json!(candidate);
-        let name = alias
-            .get("display_name")
-            .and_then(Value::as_str)
-            .unwrap_or(&candidate)
-            .to_string();
-        if !name.starts_with("YarpNeuro: ") {
-            alias["display_name"] = json!(format!("YarpNeuro: {name}"));
-        }
+        alias["display_name"] = json!(format!(
+            "YarpNeuro: GPT-{} {}",
+            version
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join("."),
+            model_type.name()
+        ));
         alias["priority"] = json!(0);
         if alias.get("upgrade").is_some() {
             alias["upgrade"] = Value::Null;
@@ -583,53 +714,37 @@ fn configure_catalog(
     }
     aliases.reverse();
     models.retain(|entry| {
-        entry
-            .get("slug")
+        let Some(slug) = entry.get("slug").and_then(Value::as_str) else {
+            return true;
+        };
+        let exact_alias = aliases
+            .iter()
+            .any(|alias| alias.get("slug").and_then(Value::as_str) == Some(slug));
+        let gateway_alias = entry
+            .get("display_name")
             .and_then(Value::as_str)
-            .is_none_or(|slug| {
-                !aliases
-                    .iter()
-                    .any(|alias| alias.get("slug").and_then(Value::as_str) == Some(slug))
-            })
+            .is_some_and(|name| name.starts_with("YarpNeuro: ") || name.starts_with("Bifrost: "))
+            && parse_model_slug(slug).is_some_and(|(kind, _)| {
+                requested.iter().any(|requested| {
+                    parse_model_slug(requested).is_some_and(|(wanted, _)| wanted == kind)
+                })
+            });
+        !exact_alias && !gateway_alias
     });
     models.splice(0..0, aliases);
     Ok((catalog, available))
 }
 
-fn requested_models(model: &str, explicit: bool) -> Result<Vec<String>, String> {
-    let requested: Vec<String> = if explicit {
-        env::var("YARPNEURO_MODELS")
-            .map_err(|_| "не удалось прочитать список моделей".to_string())?
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .collect()
-    } else {
-        DEFAULT_MODELS
-            .iter()
-            .map(|value| (*value).to_string())
-            .collect()
-    };
-    let mut result = vec![model.to_string()];
-    for candidate in requested {
-        if !valid_model_id(&candidate) {
-            return Err("имя модели содержит недопустимые символы".into());
-        }
-        if !result.contains(&candidate) {
-            result.push(candidate);
-        }
-        if result.len() > 64 {
-            return Err("укажите не более 64 моделей".into());
-        }
-    }
-    Ok(result)
-}
-
-fn valid_model_id(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-'))
+fn find_model_template(models: &[Value], model_type: ModelType) -> Option<&Value> {
+    models
+        .iter()
+        .filter_map(|entry| {
+            let slug = entry.get("slug")?.as_str()?;
+            let (kind, version) = parse_model_slug(slug)?;
+            (kind == model_type).then_some((entry, version))
+        })
+        .max_by(|(_, left), (_, right)| compare_versions(left, right))
+        .map(|(entry, _)| entry)
 }
 
 fn ensure_image_skill(codex_home: &Path) -> Result<PathBuf, String> {
@@ -685,7 +800,7 @@ fn is_yarpneuro_config(config: &serde_json::Map<String, Value>) -> bool {
         .and_then(|providers| providers.get(provider_name))
         .and_then(|provider| provider.get("base_url"))
         .and_then(Value::as_str)
-        .is_some_and(|url| url.trim_end_matches('/') == "https://neuro.tfcp.ru/v1")
+        .is_some_and(|url| url.trim_end_matches('/') == GATEWAY_BASE_URL)
 }
 
 fn verify_provider(
@@ -706,7 +821,7 @@ fn verify_provider(
         || config.get("model_provider").and_then(Value::as_str) != Some("yarpneuro")
         || config.get("model_catalog_json").and_then(Value::as_str)
             != Some(catalog_path.to_string_lossy().as_ref())
-        || provider.get("base_url").and_then(Value::as_str) != Some("https://neuro.tfcp.ru/v1")
+        || provider.get("base_url").and_then(Value::as_str) != Some(GATEWAY_BASE_URL)
         || provider.get("wire_api").and_then(Value::as_str) != Some("responses")
         || provider.pointer("/auth/command").and_then(Value::as_str) != Some(command)
         || actual_args != args
@@ -728,12 +843,6 @@ fn verify_models(result: &Value, requested: &[String]) -> Result<(), String> {
         {
             return Err(format!("модель {required} не появилась в списке Codex"));
         }
-    }
-    if !models.iter().any(|item| {
-        item.get("model").and_then(Value::as_str) == Some(requested[0].as_str())
-            && item.get("isDefault").and_then(Value::as_bool) == Some(true)
-    }) {
-        return Err("модель YarpNeuro не выбрана моделью по умолчанию".into());
     }
     Ok(())
 }
@@ -794,6 +903,92 @@ mod tests {
         assert!(!is_yarpneuro_config(
             custom_provider_with_same_name.as_object().unwrap()
         ));
+    }
+
+    #[test]
+    fn latest_models_selects_the_highest_version_for_each_type() {
+        let model_ids = [
+            "anthropic/claude-opus-5-5".to_string(),
+            "openai/gpt-6.1-terra".to_string(),
+            "openai/gpt-6.10-terra".to_string(),
+            "openai/gpt-6.2-sol".to_string(),
+            "openai/gpt-6.3-sol".to_string(),
+            "openai/gpt-6.2-luna".to_string(),
+            "openai/gpt-6.4-astra".to_string(),
+            "other/gpt-99.0-terra".to_string(),
+        ];
+
+        assert_eq!(
+            latest_openai_models(&model_ids).unwrap(),
+            [
+                "openai/gpt-6.2-luna",
+                "openai/gpt-6.10-terra",
+                "openai/gpt-6.3-sol",
+                "openai/gpt-6.4-astra",
+            ]
+        );
+    }
+
+    #[test]
+    fn latest_models_requires_all_four_model_types() {
+        let model_ids = [
+            "openai/gpt-6.2-terra".to_string(),
+            "openai/gpt-6.2-sol".to_string(),
+        ];
+
+        assert!(latest_openai_models(&model_ids).is_err());
+    }
+
+    #[test]
+    fn catalog_uses_same_type_templates_for_new_ids_and_removes_old_gateway_versions() {
+        let previous = json!({"models":[
+            {"slug":"gpt-6.1-luna","display_name":"YarpNeuro: GPT-6.1 Luna"},
+            {"slug":"gpt-6.1-terra","display_name":"YarpNeuro: GPT-6.1 Terra"},
+            {"slug":"custom/model","display_name":"Custom model"}
+        ]});
+        let bundled = json!({"models":[
+            {"slug":"gpt-6.1-luna","display_name":"GPT-6.1 Luna"},
+            {"slug":"gpt-6.1-terra","display_name":"GPT-6.1 Terra"},
+            {"slug":"gpt-6-sol","display_name":"GPT-6 Sol"},
+            {"slug":"gpt-6-astra","display_name":"GPT-6 Astra"}
+        ]});
+        let requested = [
+            "openai/gpt-6.2-luna",
+            "openai/gpt-6.10-terra",
+            "openai/gpt-6.3-sol",
+            "openai/gpt-6.4-astra",
+        ]
+        .map(str::to_string);
+
+        let (catalog, installed) = configure_catalog(previous, &bundled, &requested).unwrap();
+        let models = catalog["models"].as_array().unwrap();
+        let slugs: Vec<_> = models
+            .iter()
+            .filter_map(|model| model.get("slug").and_then(Value::as_str))
+            .collect();
+
+        assert_eq!(installed, requested);
+        assert!(slugs.contains(&"openai/gpt-6.10-terra"));
+        assert!(slugs.contains(&"openai/gpt-6.3-sol"));
+        assert!(slugs.contains(&"openai/gpt-6.4-astra"));
+        assert!(!slugs.contains(&"gpt-6.1-terra"));
+        assert!(slugs.contains(&"custom/model"));
+    }
+
+    #[test]
+    fn model_list_default_flag_does_not_override_confirmed_config() {
+        let requested = vec![
+            "openai/gpt-6.2-luna".to_string(),
+            "openai/gpt-6.10-terra".to_string(),
+            "openai/gpt-6.3-sol".to_string(),
+            "openai/gpt-6.4-astra".to_string(),
+        ];
+        let response = json!({"data": requested.iter().map(|model| json!({
+            "model": model,
+            "isDefault": false
+        })).collect::<Vec<_>>()});
+
+        assert!(verify_models(&response, &requested).is_ok());
     }
 }
 

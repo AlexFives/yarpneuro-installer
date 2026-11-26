@@ -9,6 +9,8 @@ use std::{
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+#[cfg(windows)]
+use super::credentials::suppress_console_window;
 use super::credentials::{
     Credentials, KeyKind, backup_files, home_dir, key_helper_paths, read_json_object,
     refuse_symlink, restore_files, write_helper, write_many_private,
@@ -284,7 +286,9 @@ fn ensure_closed() -> Result<(), String> {
     }
     #[cfg(windows)]
     for name in ["Claude.exe", "claude-desktop.exe"] {
-        let output = Command::new("tasklist.exe")
+        let mut command = Command::new("tasklist.exe");
+        suppress_console_window(&mut command);
+        let output = command
             .args(["/FI", &format!("IMAGENAME eq {name}"), "/FO", "CSV", "/NH"])
             .output()
             .map_err(|_| "не удалось проверить, закрыт ли Claude Desktop".to_string())?;
@@ -318,7 +322,9 @@ fn check_policy() -> Result<(), String> {
         "HKLM\\SOFTWARE\\Policies\\Claude",
         "HKCU\\SOFTWARE\\Policies\\Claude",
     ] {
-        let output = Command::new("reg.exe")
+        let mut command = Command::new("reg.exe");
+        suppress_console_window(&mut command);
+        let output = command
             .args(["query", key])
             .stdout(Stdio::null())
             .stderr(Stdio::null())

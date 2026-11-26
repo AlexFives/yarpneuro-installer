@@ -1,12 +1,13 @@
 #[cfg(unix)]
 use std::fs::Permissions;
 #[cfg(any(target_os = "macos", windows))]
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::{
     env, fs,
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 use uuid::Uuid;
@@ -75,6 +76,16 @@ pub fn ensure_directory(path: &Path, private: bool) -> Result<(), String> {
         secure_path(path, true)?;
     }
     Ok(())
+}
+
+pub fn suppress_console_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
 }
 
 pub fn read_json_object(path: &Path) -> Result<serde_json::Map<String, serde_json::Value>, String> {
@@ -310,7 +321,9 @@ fn secure_path(path: &Path, directory: bool) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        let who = Command::new("whoami.exe")
+        let mut command = Command::new("whoami.exe");
+        suppress_console_window(&mut command);
+        let who = command
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .output()
@@ -325,7 +338,9 @@ fn secure_path(path: &Path, directory: bool) -> Result<(), String> {
         let icacls = PathBuf::from(system_root)
             .join("System32")
             .join("icacls.exe");
-        let status = Command::new(icacls)
+        let mut command = Command::new(icacls);
+        suppress_console_window(&mut command);
+        let status = command
             .arg(path)
             .args(["/inheritance:r", "/grant:r"])
             .arg(grant)

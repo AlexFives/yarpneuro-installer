@@ -84,10 +84,9 @@ WebKitGTK 4.1 на целевой системе.
 
 - Codex: `https://neuro.tfcp.ru/v1`, Responses API.
 - Claude: `https://neuro.tfcp.ru/anthropic`.
-- Codex по умолчанию использует `openai/gpt-6.1-terra`. При наличии описания
-  модели установщик добавляет YarpNeuro-варианты доступных моделей из текущего
-  каталога Codex. При желании список можно задать через `YARPNEURO_MODELS`, а
-  модель по умолчанию — через `YARPNEURO_MODEL`.
+- При настройке Codex установщик получает каталог `https://neuro.tfcp.ru/v1/models`
+  с виртуальным ключом и добавляет новейшую по числовой версии OpenAI-модель
+  каждого типа: Luna, Terra, Sol и Astra. По умолчанию выбирается новейшая Terra.
 - Claude Code по умолчанию использует Opus; Sonnet и Haiku доступны в настройках
   модели клиента.
 
