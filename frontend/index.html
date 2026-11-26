@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>YarpNeuro Gateway Setup</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <main class="page">
+      <header class="page-header">
+        <p class="eyebrow">YarpNeuro для настольных приложений</p>
+        <h1>Подключить приложения</h1>
+        <p class="intro">
+          Выберите, где использовать YarpNeuro, и укажите виртуальный API-ключ.
+        </p>
+      </header>
+
+      <form id="setup-form" novalidate>
+        <fieldset class="target-list" aria-label="Выберите приложения">
+          <label class="target-card">
+            <input id="chatgpt-desktop" name="chatgptDesktop" type="checkbox" />
+            <span class="target-copy">
+              <span class="target-name">ChatGPT Desktop</span>
+              <span class="target-detail">
+                Настраивает локальные Work и Codex; локальный Work проверьте в приложении
+              </span>
+            </span>
+          </label>
+
+          <label class="target-card">
+            <input id="claude-desktop" name="claudeDesktop" type="checkbox" />
+            <span class="target-copy">
+              <span class="target-name">Claude Desktop</span>
+              <span class="target-detail">Создаёт или обновляет локальный профиль YarpNeuro</span>
+            </span>
+          </label>
+
+          <label class="target-card">
+            <input id="codex-cli" name="codexCli" type="checkbox" />
+            <span class="target-copy">
+              <span class="target-name">Codex CLI</span>
+              <span class="target-detail">Настраивает провайдера Responses API</span>
+            </span>
+          </label>
+
+          <label class="target-card">
+            <input id="claude-code-cli" name="claudeCodeCli" type="checkbox" />
+            <span class="target-copy">
+              <span class="target-name">Claude Code CLI</span>
+              <span class="target-detail">
+                Обновляет настройки пользователя, сохраняя остальные параметры
+              </span>
+            </span>
+          </label>
+        </fieldset>
+
+        <p id="selection-hint" class="field-hint">Выберите одно или несколько приложений.</p>
+
+        <div class="key-field">
+          <label for="api-key">API-ключ YarpNeuro</label>
+          <div class="key-input-wrap">
+            <input
+              id="api-key"
+              name="apiKey"
+              type="password"
+              placeholder="Вставьте виртуальный ключ YarpNeuro"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+            />
+            <button id="toggle-key" class="key-toggle" type="button" aria-pressed="false">
+              Показать
+            </button>
+          </div>
+          <p class="field-hint">
+            Ключ будет сохранён в закрытом каталоге профиля пользователя.
+          </p>
+        </div>
+
+        <button id="configure-button" class="primary-button" type="submit" disabled>
+          Настроить
+        </button>
+
+        <p class="notice">
+          Перед настройкой полностью закройте выбранные приложения, включая значки в системном трее.
+        </p>
+
+        <p id="status" class="status" role="status" aria-live="polite"></p>
+        <ul id="results" class="results" aria-live="polite" aria-relevant="additions text"></ul>
+      </form>
+    </main>
+  </body>
+</html>

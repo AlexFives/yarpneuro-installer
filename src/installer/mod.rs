@@ -5,7 +5,8 @@ mod credentials;
 
 use credentials::{Credentials, KeyKind};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TargetSelection {
     pub chatgpt_desktop: bool,
     pub claude_desktop: bool,
@@ -31,12 +32,14 @@ impl TargetSelection {
     }
 }
 
+#[derive(serde::Serialize)]
 pub struct InstallItem {
     pub target: &'static str,
     pub success: bool,
     pub message: String,
 }
 
+#[derive(serde::Serialize)]
 pub struct InstallReport {
     pub items: Vec<InstallItem>,
 }
