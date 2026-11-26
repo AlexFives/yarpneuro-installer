@@ -21,8 +21,25 @@ async fn configure_installer(selection: TargetSelection, key: String) -> Install
     }
 }
 
+#[tauri::command]
+async fn restore_configuration(selection: TargetSelection) -> InstallReport {
+    if !selection.any() {
+        return InstallReport::single_error("Выберите хотя бы одно приложение.");
+    }
+
+    match tauri::async_runtime::spawn_blocking(move || installer::restore(selection)).await {
+        Ok(report) => report,
+        Err(_) => InstallReport::single_error(
+            "Не удалось восстановить конфигурацию. Закройте установщик и попробуйте снова.",
+        ),
+    }
+}
+
 fn main() -> tauri::Result<()> {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![configure_installer])
+        .invoke_handler(tauri::generate_handler![
+            configure_installer,
+            restore_configuration
+        ])
         .run(tauri::generate_context!())
 }

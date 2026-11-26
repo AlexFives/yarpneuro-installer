@@ -3,7 +3,7 @@ mod claude_desktop;
 mod codex;
 mod credentials;
 
-use credentials::{Credentials, KeyKind};
+use credentials::Credentials;
 
 #[derive(Clone, Copy, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,9 +90,7 @@ pub fn configure(selection: TargetSelection, key: String) -> InstallReport {
     };
 
     if selection.chatgpt_desktop || selection.codex_cli {
-        let target_result = credentials
-            .store(KeyKind::Codex, &key)
-            .and_then(|()| codex::configure(selection, &credentials));
+        let target_result = codex::configure(selection, &credentials, &key);
         let result = target_result.map(|_| {
             "провайдер YarpNeuro настроен для локального Codex; перезапустите приложение"
                 .to_string()
@@ -106,19 +104,52 @@ pub fn configure(selection: TargetSelection, key: String) -> InstallReport {
     }
 
     if selection.claude_desktop {
-        let result = credentials
-            .store(KeyKind::ClaudeDesktop, &key)
-            .and_then(|()| claude_desktop::configure(&credentials));
+        let result = claude_desktop::configure(&credentials, &key);
         report.add("Claude Desktop", result);
     }
 
     if selection.claude_code_cli {
-        let result = credentials
-            .store(KeyKind::ClaudeCode, &key)
-            .and_then(|()| claude_code::configure(&credentials));
+        let result = claude_code::configure(&credentials, &key);
         report.add("Claude Code CLI", result);
     }
 
+    report
+}
+
+pub fn restore(selection: TargetSelection) -> InstallReport {
+    let mut report = InstallReport { items: Vec::new() };
+    if !selection.any() {
+        return InstallReport::single_error("Выберите хотя бы одно приложение.");
+    }
+    let credentials = match Credentials::new() {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            for (selected, label) in selected_targets(selection) {
+                if selected {
+                    report.add(label, Err(error.clone()));
+                }
+            }
+            return report;
+        }
+    };
+
+    if selection.chatgpt_desktop || selection.codex_cli {
+        let result = codex::restore(&credentials)
+            .map(|_| "предыдущая конфигурация Codex восстановлена".to_string());
+        if selection.chatgpt_desktop {
+            report.add("ChatGPT Desktop", result.clone());
+        }
+        if selection.codex_cli {
+            report.add("Codex CLI", result);
+        }
+    }
+
+    if selection.claude_desktop {
+        report.add("Claude Desktop", claude_desktop::restore(&credentials));
+    }
+    if selection.claude_code_cli {
+        report.add("Claude Code CLI", claude_code::restore(&credentials));
+    }
     report
 }
 

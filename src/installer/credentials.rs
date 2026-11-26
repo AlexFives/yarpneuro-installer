@@ -366,3 +366,345 @@ pub fn key_helper_paths(root: &Path, kind: KeyKind) -> Result<(PathBuf, PathBuf)
     ));
     Ok((key, helper))
 }
+
+const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BACKUP_FILE_BYTES: u64 = 80 * 1024 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BackupArchive {
+    version: u8,
+    entries: Vec<BackupEntry>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct BackupEntry {
+    path: PathBuf,
+    data: Option<Vec<u8>>,
+    #[serde(default)]
+    mode: Option<u32>,
+}
+
+pub fn backup_files(
+    credentials: &Credentials,
+    target: &str,
+    paths: &[PathBuf],
+) -> Result<(), String> {
+    validate_backup_name(target)?;
+    if paths.is_empty() || paths.len() > 256 {
+        return Err("не удалось определить файлы для резервной копии".into());
+    }
+
+    let mut entries = Vec::with_capacity(paths.len());
+    let mut seen = std::collections::HashSet::new();
+    let mut total_bytes = 0usize;
+    for path in paths {
+        validate_snapshot_path(path)?;
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let entry = read_backup_entry(path)?;
+        total_bytes = total_bytes.saturating_add(entry.data.as_ref().map_or(0, Vec::len));
+        if total_bytes > MAX_SNAPSHOT_BYTES {
+            return Err("конфигурация слишком велика для резервной копии".into());
+        }
+        entries.push(entry);
+    }
+
+    let archive = BackupArchive {
+        version: 1,
+        entries,
+    };
+    let encoded = serde_json::to_vec(&archive)
+        .map_err(|_| "не удалось подготовить резервную копию".to_string())?;
+    if encoded.len() as u64 > MAX_BACKUP_FILE_BYTES {
+        return Err("резервная копия слишком велика".into());
+    }
+    let directory = credentials.root.join("backups");
+    ensure_directory(&directory, true)?;
+    write_private(&directory.join(format!("{target}.json")), &encoded)
+}
+
+pub fn restore_files(
+    credentials: &Credentials,
+    target: &str,
+    target_label: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<(), String> {
+    validate_backup_name(target)?;
+    let path = credentials
+        .root
+        .join("backups")
+        .join(format!("{target}.json"));
+    refuse_symlink(&path)?;
+    let metadata = fs::metadata(&path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("резервная копия {target_label} не найдена")
+        } else {
+            "не удалось прочитать резервную копию".to_string()
+        }
+    })?;
+    if !metadata.is_file() || metadata.len() > MAX_BACKUP_FILE_BYTES {
+        return Err("файл резервной копии имеет неподдерживаемый тип или слишком велик".into());
+    }
+    let encoded = fs::read(path).map_err(|_| "не удалось прочитать резервную копию".to_string())?;
+    let archive: BackupArchive = serde_json::from_slice(&encoded)
+        .map_err(|_| "резервная копия повреждена или имеет неизвестный формат".to_string())?;
+    if archive.version != 1 || archive.entries.is_empty() || archive.entries.len() > 256 {
+        return Err("резервная копия повреждена или имеет неизвестный формат".into());
+    }
+
+    let mut total_bytes = 0usize;
+    for entry in &archive.entries {
+        validate_snapshot_path(&entry.path)?;
+        if !allowed_roots
+            .iter()
+            .any(|root| entry.path.starts_with(root) && entry.path.as_path() != root.as_path())
+        {
+            return Err(
+                "путь резервной копии выходит за пределы настроек выбранного приложения".into(),
+            );
+        }
+        refuse_symlink(&entry.path)?;
+        total_bytes = total_bytes.saturating_add(entry.data.as_ref().map_or(0, Vec::len));
+        if total_bytes > MAX_SNAPSHOT_BYTES {
+            return Err("резервная копия слишком велика".into());
+        }
+        if entry.mode.is_some_and(|mode| mode & !0o7777 != 0) {
+            return Err("резервная копия содержит неподдерживаемые права доступа".into());
+        }
+    }
+    apply_file_states(archive.entries)
+}
+
+fn validate_backup_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+    {
+        return Err("недопустимое имя резервной копии".into());
+    }
+    Ok(())
+}
+
+fn validate_snapshot_path(path: &Path) -> Result<(), String> {
+    if !path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err("путь файла конфигурации должен быть абсолютным и безопасным".into());
+    }
+    Ok(())
+}
+
+fn read_backup_entry(path: &Path) -> Result<BackupEntry, String> {
+    refuse_symlink(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_file() || metadata.len() > MAX_SNAPSHOT_BYTES as u64 {
+                return Err(
+                    "файл конфигурации имеет неподдерживаемый тип или слишком велик".into(),
+                );
+            }
+            let data =
+                fs::read(path).map_err(|_| "не удалось прочитать файл конфигурации".to_string())?;
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                Some(metadata.permissions().mode() & 0o7777)
+            };
+            #[cfg(not(unix))]
+            let mode = None;
+            Ok(BackupEntry {
+                path: path.to_path_buf(),
+                data: Some(data),
+                mode,
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BackupEntry {
+            path: path.to_path_buf(),
+            data: None,
+            mode: None,
+        }),
+        Err(_) => Err("не удалось проверить файл конфигурации".into()),
+    }
+}
+
+fn apply_file_states(states: Vec<BackupEntry>) -> Result<(), String> {
+    struct Prepared {
+        state: BackupEntry,
+        previous: BackupEntry,
+        temporary: Option<PathBuf>,
+    }
+
+    let mut prepared: Vec<Prepared> = Vec::with_capacity(states.len());
+    let mut seen = std::collections::HashSet::new();
+    for state in states {
+        validate_snapshot_path(&state.path)?;
+        if !seen.insert(state.path.clone()) {
+            return Err("резервная копия содержит повторяющиеся пути".into());
+        }
+        refuse_symlink(&state.path)?;
+        let previous = read_backup_entry(&state.path)?;
+        prepared.push(Prepared {
+            state,
+            previous,
+            temporary: None,
+        });
+    }
+
+    for index in 0..prepared.len() {
+        let Some(data) = prepared[index].state.data.as_deref() else {
+            continue;
+        };
+        let parent = prepared[index]
+            .state
+            .path
+            .parent()
+            .ok_or_else(|| "не удалось определить каталог файла конфигурации".to_string())?;
+        let temporary = prepared[index].state.path.with_file_name(format!(
+            ".yarpneuro-restore-{}.tmp",
+            Uuid::new_v4().simple()
+        ));
+        let staged =
+            ensure_directory(parent, false).and_then(|()| write_new_private(&temporary, data));
+        if let Err(error) = staged {
+            for item in &prepared {
+                if let Some(path) = &item.temporary {
+                    let _ = fs::remove_file(path);
+                }
+            }
+            return Err(error);
+        }
+        prepared[index].temporary = Some(temporary);
+    }
+
+    for index in 0..prepared.len() {
+        let item = &prepared[index];
+        let result = match (&item.state.data, &item.temporary) {
+            (Some(_), Some(temporary)) => replace_file(temporary, &item.state.path),
+            (None, None) => match fs::remove_file(&item.state.path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err("не удалось удалить файл, созданный установщиком".into()),
+            },
+            _ => Err("резервная копия повреждена".into()),
+        };
+        let result = result.and_then(|()| set_saved_mode(&item.state));
+        if let Err(error) = result {
+            let restored = prepared[..=index]
+                .iter()
+                .rev()
+                .all(|changed| apply_saved_state(&changed.previous).is_ok());
+            for leftover in &prepared[index..] {
+                if let Some(path) = &leftover.temporary {
+                    let _ = fs::remove_file(path);
+                }
+            }
+            return Err(if restored {
+                format!("{error}; прежние настройки восстановлены")
+            } else {
+                "не удалось восстановить конфигурацию и вернуть часть прежних настроек".into()
+            });
+        }
+    }
+    Ok(())
+}
+
+fn apply_saved_state(state: &BackupEntry) -> Result<(), String> {
+    match &state.data {
+        Some(data) => {
+            write_private(&state.path, data)?;
+            set_saved_mode(state)
+        }
+        None => match fs::remove_file(&state.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("не удалось удалить файл".into()),
+        },
+    }
+}
+
+fn set_saved_mode(state: &BackupEntry) -> Result<(), String> {
+    #[cfg(unix)]
+    if let Some(mode) = state.mode {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&state.path, fs::Permissions::from_mode(mode))
+            .map_err(|_| "не удалось восстановить права доступа к файлу".to_string())?;
+    }
+    #[cfg(not(unix))]
+    let _ = state;
+    Ok(())
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+
+    fn test_root() -> PathBuf {
+        let path = env::temp_dir().join(format!("yarpneuro-backup-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn restore_recreates_files_and_removes_paths_that_were_absent() {
+        let root = test_root();
+        let app_dir = root.join("app");
+        let private_dir = root.join("private");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&private_dir).unwrap();
+        let config = app_dir.join("settings.json");
+        let generated = app_dir.join("generated.json");
+        fs::write(&config, b"original").unwrap();
+        let credentials = Credentials { root: private_dir };
+
+        backup_files(&credentials, "unit", &[config.clone(), generated.clone()]).unwrap();
+        fs::write(&config, b"yarpneuro").unwrap();
+        fs::write(&generated, b"created during setup").unwrap();
+
+        restore_files(&credentials, "unit", "test target", &[app_dir.clone()]).unwrap();
+
+        assert_eq!(fs::read(&config).unwrap(), b"original");
+        assert!(!generated.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_fails_when_backup_is_missing() {
+        let root = test_root();
+        let credentials = Credentials {
+            root: root.join("private"),
+        };
+        fs::create_dir_all(&credentials.root).unwrap();
+
+        let error =
+            restore_files(&credentials, "unit", "test target", &[root.clone()]).unwrap_err();
+
+        assert!(error.contains("резервная копия"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_rejects_paths_outside_the_selected_target() {
+        let root = test_root();
+        let private_dir = root.join("private");
+        let app_dir = root.join("app");
+        let outside = root.join("outside.json");
+        fs::create_dir_all(&private_dir).unwrap();
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(&outside, b"keep me").unwrap();
+        let credentials = Credentials { root: private_dir };
+        backup_files(&credentials, "unit", &[outside.clone()]).unwrap();
+
+        let error = restore_files(&credentials, "unit", "test target", &[app_dir]).unwrap_err();
+
+        assert!(error.contains("путь резервной копии"));
+        assert_eq!(fs::read(&outside).unwrap(), b"keep me");
+        fs::remove_dir_all(root).unwrap();
+    }
+}

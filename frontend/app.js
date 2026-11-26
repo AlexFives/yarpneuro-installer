@@ -8,11 +8,19 @@ const targets = [
 const apiKeyInput = document.querySelector("#api-key");
 const toggleKeyButton = document.querySelector("#toggle-key");
 const configureButton = document.querySelector("#configure-button");
+const restoreButton = document.querySelector("#restore-button");
 const selectionHint = document.querySelector("#selection-hint");
 const status = document.querySelector("#status");
 const results = document.querySelector("#results");
+const confirmationDialog = document.querySelector("#confirmation-dialog");
+const confirmationTitle = document.querySelector("#confirmation-title");
+const confirmationMessage = document.querySelector("#confirmation-message");
+const confirmButton = document.querySelector("#confirm-action");
+const cancelButton = document.querySelector("#cancel-confirmation");
 
 let isRunning = false;
+let pendingAction = null;
+let pendingKey = "";
 
 function selectedTargets() {
   return Object.fromEntries(
@@ -30,6 +38,7 @@ function selectionCount() {
 function updateFormState() {
   const count = selectionCount();
   configureButton.disabled = isRunning || count === 0;
+  restoreButton.disabled = isRunning || count === 0;
   apiKeyInput.disabled = isRunning;
   toggleKeyButton.disabled = isRunning;
 
@@ -47,7 +56,7 @@ function setStatus(message, kind = "") {
   status.className = kind ? `status status--${kind}` : "status";
 }
 
-function renderReport(report) {
+function renderReport(report, action) {
   results.replaceChildren();
 
   for (const item of report.items ?? []) {
@@ -65,10 +74,60 @@ function renderReport(report) {
   }
 
   const hasFailure = (report.items ?? []).some((item) => !item.success);
+  const operation = action === "restore" ? "Восстановление" : "Настройка";
   setStatus(
-    hasFailure ? "Настройка завершилась с ошибкой." : "Настройка завершена.",
+    hasFailure ? `${operation} завершилась с ошибкой.` : `${operation} завершена.`,
     hasFailure ? "error" : "success",
   );
+}
+
+function openConfirmation(action, key = "") {
+  pendingAction = action;
+  pendingKey = key;
+  if (action === "configure") {
+    confirmationTitle.textContent = "Настроить выбранные приложения?";
+    confirmationMessage.textContent =
+      "Текущая конфигурация будет перезаписана. Если сейчас нет подключения к YarpNeuro, установщик сохранит её дамп — его можно будет вернуть кнопкой «Вернуть конфигурацию». Готовы продолжить?";
+  } else {
+    confirmationTitle.textContent = "Вернуть предыдущую конфигурацию?";
+    confirmationMessage.textContent =
+      "Конфигурация YarpNeuro будет удалена для выбранных приложений, а на её место вернётся сохранённый дамп. Если копии нет, для приложения будет показана ошибка. Готовы продолжить?";
+  }
+  confirmationDialog.showModal();
+}
+
+async function runAction(action, key = "") {
+  if (!window.__TAURI__?.core?.invoke) {
+    apiKeyInput.value = "";
+    setStatus("Не удалось подключиться к установщику. Перезапустите приложение.", "error");
+    return;
+  }
+
+  isRunning = true;
+  results.replaceChildren();
+  setStatus(action === "restore" ? "Восстанавливаем конфигурацию…" : "Настраиваем выбранные приложения…");
+  updateFormState();
+
+  let submittedKey = key;
+  try {
+    const report = action === "restore"
+      ? await window.__TAURI__.core.invoke("restore_configuration", {
+        selection: selectedTargets(),
+      })
+      : await window.__TAURI__.core.invoke("configure_installer", {
+        selection: selectedTargets(),
+        key: submittedKey,
+      });
+    renderReport(report, action);
+  } catch {
+    const operation = action === "restore" ? "восстановить конфигурацию" : "выполнить настройку";
+    setStatus(`Не удалось ${operation}. Закройте установщик и попробуйте снова.`, "error");
+  } finally {
+    submittedKey = "";
+    apiKeyInput.value = "";
+    isRunning = false;
+    updateFormState();
+  }
 }
 
 for (const [id] of targets) {
@@ -83,7 +142,7 @@ toggleKeyButton.addEventListener("click", () => {
   apiKeyInput.focus();
 });
 
-form.addEventListener("submit", async (event) => {
+form.addEventListener("submit", (event) => {
   event.preventDefault();
   if (isRunning) return;
 
@@ -99,32 +158,31 @@ form.addEventListener("submit", async (event) => {
     return;
   }
 
-  if (!window.__TAURI__?.core?.invoke) {
-    apiKeyInput.value = "";
-    setStatus("Не удалось подключиться к установщику. Перезапустите приложение.", "error");
+  openConfirmation("configure", key);
+});
+
+restoreButton.addEventListener("click", () => {
+  if (isRunning) return;
+  if (selectionCount() === 0) {
+    setStatus("Выберите хотя бы одно приложение.", "error");
     return;
   }
+  openConfirmation("restore");
+});
 
-  isRunning = true;
-  results.replaceChildren();
-  setStatus("Настраиваем выбранные приложения…");
-  updateFormState();
+confirmButton.addEventListener("click", async () => {
+  const action = pendingAction;
+  const key = pendingKey;
+  pendingAction = null;
+  pendingKey = "";
+  confirmationDialog.close();
+  if (action) await runAction(action, key);
+});
 
-  let submittedKey = key;
-  try {
-    const report = await window.__TAURI__.core.invoke("configure_installer", {
-      selection: selectedTargets(),
-      key: submittedKey,
-    });
-    renderReport(report);
-  } catch {
-    setStatus("Не удалось выполнить настройку. Закройте установщик и попробуйте снова.", "error");
-  } finally {
-    submittedKey = "";
-    apiKeyInput.value = "";
-    isRunning = false;
-    updateFormState();
-  }
+cancelButton.addEventListener("click", () => confirmationDialog.close());
+confirmationDialog.addEventListener("close", () => {
+  pendingAction = null;
+  pendingKey = "";
 });
 
 updateFormState();

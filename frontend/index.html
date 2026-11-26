@@ -80,17 +80,31 @@
           </p>
         </div>
 
-        <button id="configure-button" class="primary-button" type="submit" disabled>
-          Настроить
-        </button>
+        <div class="action-buttons">
+          <button id="configure-button" class="primary-button" type="submit" disabled>
+            Настроить
+          </button>
+          <button id="restore-button" class="secondary-button" type="button" disabled>
+            Вернуть конфигурацию
+          </button>
+        </div>
 
         <p class="notice">
-          Перед настройкой полностью закройте выбранные приложения, включая значки в системном трее.
+          Перед настройкой или восстановлением полностью закройте выбранные приложения, включая значки в системном трее.
         </p>
 
         <p id="status" class="status" role="status" aria-live="polite"></p>
         <ul id="results" class="results" aria-live="polite" aria-relevant="additions text"></ul>
       </form>
     </main>
+
+    <dialog id="confirmation-dialog" class="confirmation-dialog" aria-labelledby="confirmation-title">
+      <h2 id="confirmation-title">Подтвердите действие</h2>
+      <p id="confirmation-message"></p>
+      <div class="confirmation-actions">
+        <button id="cancel-confirmation" class="secondary-button" type="button">Отмена</button>
+        <button id="confirm-action" class="primary-button" type="button">Да</button>
+      </div>
+    </dialog>
   </body>
 </html>

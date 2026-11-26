@@ -10,11 +10,13 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::credentials::{
-    Credentials, KeyKind, home_dir, key_helper_paths, read_json_object, refuse_symlink,
-    write_helper, write_many_private,
+    Credentials, KeyKind, backup_files, home_dir, key_helper_paths, read_json_object,
+    refuse_symlink, restore_files, write_helper, write_many_private,
 };
 
-pub fn configure(credentials: &Credentials) -> Result<String, String> {
+const YARPNEURO_BASE_URL: &str = "https://neuro.tfcp.ru/anthropic";
+
+pub fn configure(credentials: &Credentials, key: &str) -> Result<String, String> {
     if env::var_os("CLAUDE_USER_DATA_DIR").is_some_and(|value| !value.is_empty()) {
         return Err("у Claude Desktop задан нестандартный каталог данных; выберите профиль вручную в приложении".into());
     }
@@ -73,6 +75,22 @@ pub fn configure(credentials: &Credentials) -> Result<String, String> {
     } else {
         String::new()
     };
+    let current_is_yarpneuro = match active.as_deref() {
+        Some(id) => {
+            let path = library.join(format!("{id}.json"));
+            if path.exists() {
+                let current = read_json_object(&path)?;
+                current.get("inferenceProvider").and_then(Value::as_str) == Some("gateway")
+                    && current
+                        .get("inferenceGatewayBaseUrl")
+                        .and_then(Value::as_str)
+                        .is_some_and(|url| url.trim_end_matches('/') == YARPNEURO_BASE_URL)
+            } else {
+                false
+            }
+        }
+        None => false,
+    };
     let reuse = active.as_ref().is_some_and(|id| {
         marker == *id
             && entries
@@ -126,6 +144,21 @@ pub fn configure(credentials: &Credentials) -> Result<String, String> {
     }
 
     let (_, helper_path) = key_helper_paths(&credentials.root, KeyKind::ClaudeDesktop)?;
+    if !current_is_yarpneuro {
+        backup_files(
+            credentials,
+            "claude-desktop",
+            &[
+                meta_path.clone(),
+                state_path.clone(),
+                profile_path.clone(),
+                marker_path.clone(),
+                credentials.key_path(KeyKind::ClaudeDesktop),
+                helper_path.clone(),
+            ],
+        )?;
+    }
+    credentials.store(KeyKind::ClaudeDesktop, key)?;
     let helper_content = if cfg!(target_os = "windows") {
         powershell_json_helper()
     } else {
@@ -135,10 +168,7 @@ pub fn configure(credentials: &Credentials) -> Result<String, String> {
     let helper = helper_path.to_string_lossy().into_owned();
 
     profile.insert("inferenceProvider".into(), json!("gateway"));
-    profile.insert(
-        "inferenceGatewayBaseUrl".into(),
-        json!("https://neuro.tfcp.ru/anthropic"),
-    );
+    profile.insert("inferenceGatewayBaseUrl".into(), json!(YARPNEURO_BASE_URL));
     profile.insert("inferenceGatewayAuthScheme".into(), json!("bearer"));
     profile.insert("inferenceCredentialKind".into(), json!("helper-script"));
     profile.insert("inferenceCredentialHelper".into(), json!(helper));
@@ -178,6 +208,23 @@ pub fn configure(credentials: &Credentials) -> Result<String, String> {
     ];
     write_many_private(writes)?;
     Ok("локальный профиль YarpNeuro выбран; откройте Claude Desktop заново".into())
+}
+
+pub fn restore(credentials: &Credentials) -> Result<String, String> {
+    if env::var_os("CLAUDE_USER_DATA_DIR").is_some_and(|value| !value.is_empty()) {
+        return Err("у Claude Desktop задан нестандартный каталог данных; выберите профиль вручную в приложении".into());
+    }
+    ensure_closed()?;
+    check_policy()?;
+    let app_dir = app_config_dir()?.join("Claude-3p");
+    let allowed_roots = [app_dir, credentials.root.clone()];
+    restore_files(
+        credentials,
+        "claude-desktop",
+        "Claude Desktop",
+        &allowed_roots,
+    )?;
+    Ok("предыдущая конфигурация Claude Desktop восстановлена".into())
 }
 
 fn read_entries(meta: &Map<String, Value>) -> Result<Vec<Value>, String> {

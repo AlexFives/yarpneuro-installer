@@ -2,7 +2,10 @@ use std::{env, fs, path::PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use super::credentials::{Credentials, home_dir, read_json_object, refuse_symlink, write_private};
+use super::credentials::{
+    Credentials, KeyKind, backup_files, home_dir, read_json_object, refuse_symlink, restore_files,
+    write_private,
+};
 
 const OVERRIDES: &[&str] = &[
     "ANTHROPIC_AUTH_TOKEN",
@@ -17,27 +20,25 @@ const OVERRIDES: &[&str] = &[
     "CLAUDE_CODE_USE_MANTLE",
 ];
 
-pub fn configure(credentials: &Credentials) -> Result<String, String> {
+const YARPNEURO_BASE_URL: &str = "https://neuro.tfcp.ru/anthropic";
+
+pub fn configure(credentials: &Credentials, key: &str) -> Result<String, String> {
     check_environment()?;
-    let config_dir = match env::var_os("CLAUDE_CONFIG_DIR") {
-        Some(value) => {
-            let path = PathBuf::from(value);
-            if !path.is_absolute() {
-                return Err("CLAUDE_CONFIG_DIR должен быть абсолютным путём".into());
-            }
-            path
-        }
-        None => home_dir()?.join(".claude"),
-    };
-    if !config_dir.is_absolute() || config_dir == home_dir()? || config_dir.parent().is_none() {
-        return Err("небезопасный каталог настроек Claude Code".into());
-    }
+    let config_dir = config_dir()?;
     refuse_symlink(&config_dir)?;
     fs::create_dir_all(&config_dir)
         .map_err(|_| "не удалось создать каталог Claude Code".to_string())?;
     refuse_symlink(&config_dir)?;
     let settings_path = config_dir.join("settings.json");
     let mut settings = read_json_object(&settings_path)?;
+    let key_path = credentials.key_path(KeyKind::ClaudeCode);
+    if !is_yarpneuro(&settings) {
+        backup_files(
+            credentials,
+            "claude-code",
+            &[settings_path.clone(), key_path],
+        )?;
+    }
 
     let mut env_values = settings
         .remove("env")
@@ -72,10 +73,7 @@ pub fn configure(credentials: &Credentials) -> Result<String, String> {
             env_values.insert("ANTHROPIC_CUSTOM_HEADERS".into(), Value::String(kept));
         }
     }
-    env_values.insert(
-        "ANTHROPIC_BASE_URL".into(),
-        json!("https://neuro.tfcp.ru/anthropic"),
-    );
+    env_values.insert("ANTHROPIC_BASE_URL".into(), json!(YARPNEURO_BASE_URL));
     env_values.insert(
         "ANTHROPIC_DEFAULT_OPUS_MODEL".into(),
         json!("anthropic/claude-opus-5-5"),
@@ -98,12 +96,50 @@ pub fn configure(credentials: &Credentials) -> Result<String, String> {
     };
     settings.insert("apiKeyHelper".into(), json!(helper));
 
-    write_private(
-        &settings_path,
-        format!("{}\n", Value::Object(settings)).as_bytes(),
-    )?;
-    let _ = credentials;
+    let encoded_settings = format!("{}\n", Value::Object(settings));
+    credentials.store(KeyKind::ClaudeCode, key)?;
+    write_private(&settings_path, encoded_settings.as_bytes())?;
     Ok("настройки сохранены; проверьте подключение в новом сеансе".into())
+}
+
+pub fn restore(credentials: &Credentials) -> Result<String, String> {
+    let config_dir = config_dir()?;
+    let allowed_roots = [config_dir, credentials.root.clone()];
+    restore_files(
+        credentials,
+        "claude-code",
+        "Claude Code CLI",
+        &allowed_roots,
+    )?;
+    Ok("предыдущая конфигурация Claude Code CLI восстановлена".into())
+}
+
+fn config_dir() -> Result<PathBuf, String> {
+    let config_dir = match env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(value) => {
+            let path = PathBuf::from(value);
+            if !path.is_absolute() {
+                return Err("CLAUDE_CONFIG_DIR должен быть абсолютным путём".into());
+            }
+            path
+        }
+        None => home_dir()?.join(".claude"),
+    };
+    if !config_dir.is_absolute() || config_dir == home_dir()? || config_dir.parent().is_none() {
+        return Err("небезопасный каталог настроек Claude Code".into());
+    }
+    Ok(config_dir)
+}
+
+fn is_yarpneuro(settings: &Map<String, Value>) -> bool {
+    let base_url = settings
+        .get("env")
+        .and_then(Value::as_object)
+        .and_then(|env| env.get("ANTHROPIC_BASE_URL"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    base_url == YARPNEURO_BASE_URL
 }
 
 fn check_environment() -> Result<(), String> {
@@ -135,4 +171,25 @@ fn is_conflicting_header(line: &str) -> bool {
         name.trim().to_ascii_lowercase().as_str(),
         "authorization" | "x-api-key" | "x-bf-vk"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yarpneuro_detection_checks_the_active_base_url() {
+        let configured = serde_json::from_value::<Map<String, Value>>(json!({
+            "env": {"ANTHROPIC_BASE_URL": "https://neuro.tfcp.ru/anthropic/"}
+        }))
+        .unwrap();
+        let other_provider = serde_json::from_value::<Map<String, Value>>(json!({
+            "env": {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
+            "apiKeyHelper": "cat $HOME/.yarpneuro-desktop/claude-code-gateway-key"
+        }))
+        .unwrap();
+
+        assert!(is_yarpneuro(&configured));
+        assert!(!is_yarpneuro(&other_provider));
+    }
 }

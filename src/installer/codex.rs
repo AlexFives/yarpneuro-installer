@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::credentials::{
-    Credentials, KeyKind, ensure_directory, home_dir, key_helper_paths, refuse_symlink,
-    write_helper, write_private,
+    Credentials, KeyKind, backup_files, ensure_directory, home_dir, key_helper_paths,
+    refuse_symlink, restore_files, write_helper, write_private,
 };
 
 const DEFAULT_MODEL: &str = "openai/gpt-6.1-terra";
@@ -36,6 +36,7 @@ struct Engine {
 pub fn configure(
     selection: super::TargetSelection,
     credentials: &Credentials,
+    key: &str,
 ) -> Result<String, String> {
     check_environment()?;
     let codex_home = codex_home()?;
@@ -70,9 +71,23 @@ pub fn configure(
     ensure_directory(&check_home, true)?;
     ensure_directory(&check_work, true)?;
 
-    let result = configure_with_engine(&engine, &codex_home, &check_home, &check_work, credentials);
+    let result = configure_with_engine(
+        &engine,
+        &codex_home,
+        &check_home,
+        &check_work,
+        credentials,
+        key,
+    );
     let _ = fs::remove_dir_all(&temp);
     result
+}
+
+pub fn restore(credentials: &Credentials) -> Result<String, String> {
+    let codex_home = codex_home()?;
+    let allowed_roots = [codex_home, credentials.root.clone()];
+    restore_files(credentials, "codex", "Codex", &allowed_roots)?;
+    Ok("предыдущая конфигурация Codex восстановлена".into())
 }
 
 fn configure_with_engine(
@@ -81,6 +96,7 @@ fn configure_with_engine(
     check_home: &Path,
     check_work: &Path,
     credentials: &Credentials,
+    key: &str,
 ) -> Result<String, String> {
     let mut server = Server::start(engine, codex_home, check_work)?;
     server.initialize()?;
@@ -137,13 +153,24 @@ fn configure_with_engine(
         "yarpneuro-desktop-models-{}.json",
         Uuid::new_v4().simple()
     ));
+    let (key_path, helper_path) = key_helper_paths(&credentials.root, KeyKind::Codex)?;
+    if !is_yarpneuro_config(config) {
+        let mut paths = vec![
+            codex_home.join("config.toml"),
+            catalog_path.clone(),
+            key_path.clone(),
+            helper_path.clone(),
+        ];
+        paths.extend(image_skill_file_paths(codex_home));
+        backup_files(credentials, "codex", &paths)?;
+    }
+    credentials.store(KeyKind::Codex, key)?;
     write_private(
         &catalog_path,
         &serde_json::to_vec_pretty(&catalog)
             .map_err(|_| "не удалось подготовить каталог моделей".to_string())?,
     )?;
 
-    let (key_path, helper_path) = key_helper_paths(&credentials.root, KeyKind::Codex)?;
     let auth_command;
     let auth_args;
     if cfg!(target_os = "windows") {
@@ -638,6 +665,29 @@ fn ensure_image_skill(codex_home: &Path) -> Result<PathBuf, String> {
     Ok(skill)
 }
 
+fn image_skill_file_paths(codex_home: &Path) -> [PathBuf; 4] {
+    let skill = codex_home.join("skills").join("yarpneuro-imagegen");
+    [
+        skill.join("SKILL.md"),
+        skill.join("scripts").join("generate.sh"),
+        skill.join("scripts").join("generate.ps1"),
+        skill.join("scripts").join("response.awk"),
+    ]
+}
+
+fn is_yarpneuro_config(config: &serde_json::Map<String, Value>) -> bool {
+    let Some(provider_name) = config.get("model_provider").and_then(Value::as_str) else {
+        return false;
+    };
+    config
+        .get("model_providers")
+        .and_then(Value::as_object)
+        .and_then(|providers| providers.get(provider_name))
+        .and_then(|provider| provider.get("base_url"))
+        .and_then(Value::as_str)
+        .is_some_and(|url| url.trim_end_matches('/') == "https://neuro.tfcp.ru/v1")
+}
+
 fn verify_provider(
     result: &Value,
     model: &str,
@@ -719,6 +769,32 @@ fn verify_skills(result: &Value) -> Result<(), String> {
         return Err("активные правила Codex не выбрали навык генерации YarpNeuro".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yarpneuro_detection_checks_the_active_provider_endpoint() {
+        let configured = json!({
+            "model_provider": "yarpneuro",
+            "model_providers": {
+                "yarpneuro": {"base_url": "https://neuro.tfcp.ru/v1"}
+            }
+        });
+        let custom_provider_with_same_name = json!({
+            "model_provider": "yarpneuro",
+            "model_providers": {
+                "yarpneuro": {"base_url": "https://custom.example/v1"}
+            }
+        });
+
+        assert!(is_yarpneuro_config(configured.as_object().unwrap()));
+        assert!(!is_yarpneuro_config(
+            custom_provider_with_same_name.as_object().unwrap()
+        ));
+    }
 }
 
 struct Server {
