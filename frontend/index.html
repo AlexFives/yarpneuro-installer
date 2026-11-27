@@ -10,101 +10,85 @@
   </head>
   <body>
     <main class="page">
-      <header class="page-header">
-        <p class="eyebrow">YarpNeuro для настольных приложений</p>
-        <h1>Подключить приложения</h1>
-        <p class="intro">
-          Выберите, где использовать YarpNeuro, и укажите виртуальный API-ключ.
-        </p>
-      </header>
+      <p class="eyebrow">YarpNeuro</p>
+      <section id="welcome-screen" class="screen" aria-labelledby="welcome-title">
+        <h1 id="welcome-title">Подключите приложения к YarpNeuro</h1>
+        <p class="intro">Поможем проверить приложение и установить конфигурацию.</p>
+        <div class="actions"><button id="start" class="primary-button" type="button">Начать настройку</button></div>
+      </section>
 
-      <form id="setup-form" novalidate>
-        <fieldset class="target-list" aria-label="Выберите приложения">
-          <label class="target-card">
-            <input id="chatgpt-desktop" name="chatgptDesktop" type="checkbox" />
-            <span class="target-copy">
-              <span class="target-name">ChatGPT Desktop</span>
-              <span class="target-detail">
-                Настраивает локальные Work и Codex; локальный Work проверьте в приложении
-              </span>
-            </span>
-          </label>
-
-          <label class="target-card">
-            <input id="claude-desktop" name="claudeDesktop" type="checkbox" />
-            <span class="target-copy">
-              <span class="target-name">Claude Desktop</span>
-              <span class="target-detail">Создаёт или обновляет локальный профиль YarpNeuro</span>
-            </span>
-          </label>
-
-          <label class="target-card">
-            <input id="codex-cli" name="codexCli" type="checkbox" />
-            <span class="target-copy">
-              <span class="target-name">Codex CLI</span>
-              <span class="target-detail">Настраивает провайдера Responses API</span>
-            </span>
-          </label>
-
-          <label class="target-card">
-            <input id="claude-code-cli" name="claudeCodeCli" type="checkbox" />
-            <span class="target-copy">
-              <span class="target-name">Claude Code CLI</span>
-              <span class="target-detail">
-                Обновляет настройки пользователя, сохраняя остальные параметры
-              </span>
-            </span>
-          </label>
-        </fieldset>
-
-        <p id="selection-hint" class="field-hint">Выберите одно или несколько приложений.</p>
-
-        <div class="key-field">
-          <label for="api-key">API-ключ YarpNeuro</label>
-          <div class="key-input-wrap">
-            <input
-              id="api-key"
-              name="apiKey"
-              type="password"
-              placeholder="Вставьте виртуальный ключ YarpNeuro"
-              autocomplete="off"
-              autocapitalize="off"
-              spellcheck="false"
-            />
-            <button id="toggle-key" class="key-toggle" type="button" aria-pressed="false">
-              Показать
-            </button>
+      <section id="key-screen" class="screen" aria-labelledby="key-title" hidden>
+        <button class="back-button" type="button" data-back="welcome">← Назад</button>
+        <p class="step-label">Шаг 1 из 3</p>
+        <h1 id="key-title">Введите API-ключ</h1>
+        <p class="intro">Укажите виртуальный ключ YarpNeuro для подключения приложения.</p>
+        <form id="key-form" novalidate>
+          <div class="key-field">
+            <label for="api-key">API-ключ</label>
+            <div class="key-input-wrap">
+              <input id="api-key" type="password" placeholder="Вставьте ключ" autocomplete="off" autocapitalize="off" spellcheck="false" />
+              <button id="toggle-key" class="key-toggle" type="button" aria-pressed="false">Показать</button>
+            </div>
+            <p class="field-hint">Ключ будет сохранён в защищённом каталоге вашего профиля.</p>
           </div>
-          <p class="field-hint">
-            Ключ будет сохранён в закрытом каталоге профиля пользователя.
-          </p>
+          <p id="key-status" class="status" role="status" aria-live="polite"></p>
+          <div class="actions"><button id="validate-key" class="primary-button" type="submit" disabled>Продолжить</button></div>
+        </form>
+        <div class="restore-entry">
+          <p>Нужно вернуть прежние настройки?</p>
+          <button id="choose-restore" class="text-button" type="button">Вернуть конфигурацию</button>
         </div>
+      </section>
 
-        <div class="action-buttons">
-          <button id="configure-button" class="primary-button" type="submit" disabled>
-            Настроить
-          </button>
-          <button id="restore-button" class="secondary-button" type="button" disabled>
-            Вернуть конфигурацию
-          </button>
+      <section id="target-screen" class="screen" aria-labelledby="target-title" hidden>
+        <button class="back-button" type="button" data-back="key">← Назад</button>
+        <p class="step-label">Выбор приложения</p>
+        <h1 id="target-title">Выберите приложение</h1>
+        <p id="target-intro" class="intro"></p>
+        <fieldset class="target-list" aria-label="Выберите приложение">
+          <label class="target-card"><span class="target-copy"><span class="target-name">ChatGPT / Codex</span><span class="target-detail">Общие настройки локального Codex и Codex CLI</span></span><input type="radio" name="target" value="codex" /><span class="switch" aria-hidden="true"></span></label>
+          <label class="target-card"><span class="target-copy"><span class="target-name">Claude Desktop</span><span class="target-detail">Настольное приложение</span></span><input type="radio" name="target" value="claudeDesktop" /><span class="switch" aria-hidden="true"></span></label>
+          <label class="target-card"><span class="target-copy"><span class="target-name">Claude Code CLI</span><span class="target-detail">Приложение для терминала</span></span><input type="radio" name="target" value="claudeCode" /><span class="switch" aria-hidden="true"></span></label>
+        </fieldset>
+        <div class="actions"><button id="target-continue" class="primary-button" type="button" disabled>Продолжить</button></div>
+      </section>
+
+      <section id="checks-screen" class="screen" aria-labelledby="checks-title" hidden>
+        <button class="back-button" type="button" data-back="target">← Назад</button>
+        <p id="checks-step" class="step-label">Проверка приложения</p>
+        <h1 id="checks-title">Проверяем готовность</h1>
+        <p id="checks-intro" class="intro"></p>
+        <ul id="checks-list" class="checks-list" aria-live="polite"></ul>
+        <p id="checks-status" class="status" role="status" aria-live="polite"></p>
+        <div class="actions checks-actions">
+          <button id="run-operation" class="primary-button" type="button" disabled>Установить конфигурацию</button>
+          <button id="retry-checks" class="secondary-button" type="button" hidden>Повторить проверки</button>
         </div>
+      </section>
 
-        <p class="notice">
-          Перед настройкой или восстановлением полностью закройте выбранные приложения, включая значки в системном трее.
-        </p>
+      <section id="working-screen" class="screen" aria-labelledby="working-title" hidden>
+        <button id="working-back" class="back-button" type="button">← Назад</button>
+        <div class="working"><span class="spinner spinner-large" aria-hidden="true"></span><h1 id="working-title">Выполняется установка</h1><p class="intro">Это может занять некоторое время.</p></div>
+      </section>
 
-        <p id="status" class="status" role="status" aria-live="polite"></p>
-        <ul id="results" class="results" aria-live="polite" aria-relevant="additions text"></ul>
-      </form>
+      <section id="done-screen" class="screen" aria-labelledby="done-title" hidden>
+        <button class="back-button" type="button" data-back="checks">← Назад</button>
+        <div class="done-mark" aria-hidden="true">✓</div>
+        <h1 id="done-title">Готово</h1>
+        <p id="done-message" class="intro"></p>
+        <div class="actions"><button id="finish" class="primary-button" type="button">Завершить</button></div>
+      </section>
     </main>
 
     <dialog id="confirmation-dialog" class="confirmation-dialog" aria-labelledby="confirmation-title">
-      <h2 id="confirmation-title">Подтвердите действие</h2>
+      <h2 id="confirmation-title"></h2>
       <p id="confirmation-message"></p>
-      <div class="confirmation-actions">
-        <button id="cancel-confirmation" class="secondary-button" type="button">Отмена</button>
-        <button id="confirm-action" class="primary-button" type="button">Да</button>
-      </div>
+      <div class="confirmation-actions"><button id="cancel-confirmation" class="secondary-button" type="button">Отмена</button><button id="confirm-action" class="primary-button" type="button">Установить</button></div>
+    </dialog>
+    <dialog id="error-dialog" class="confirmation-dialog" aria-labelledby="error-title">
+      <h2 id="error-title">Не удалось выполнить действие</h2>
+      <p id="operation-error"></p>
+      <div class="confirmation-actions single"><button id="error-ok" class="primary-button" type="button">Ок</button></div>
     </dialog>
   </body>
 </html>

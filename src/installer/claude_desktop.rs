@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::credentials::suppress_console_window;
 use super::credentials::{
     Credentials, KeyKind, backup_files, home_dir, key_helper_paths, read_json_object,
-    refuse_symlink, restore_files, write_helper, write_many_private,
+    refuse_symlink, restore_files, with_rollback, write_helper, write_many_private,
 };
 
 const YARPNEURO_BASE_URL: &str = "https://neuro.tfcp.ru/anthropic";
@@ -146,70 +146,70 @@ pub fn configure(credentials: &Credentials, key: &str) -> Result<String, String>
     }
 
     let (_, helper_path) = key_helper_paths(&credentials.root, KeyKind::ClaudeDesktop)?;
-    if !current_is_yarpneuro {
-        backup_files(
-            credentials,
-            "claude-desktop",
-            &[
-                meta_path.clone(),
-                state_path.clone(),
-                profile_path.clone(),
-                marker_path.clone(),
-                credentials.key_path(KeyKind::ClaudeDesktop),
-                helper_path.clone(),
-            ],
-        )?;
-    }
-    credentials.store(KeyKind::ClaudeDesktop, key)?;
-    let helper_content = if cfg!(target_os = "windows") {
-        powershell_json_helper()
-    } else {
-        unix_json_helper()
-    };
-    write_helper(&helper_path, &helper_content)?;
-    let helper = helper_path.to_string_lossy().into_owned();
-
-    profile.insert("inferenceProvider".into(), json!("gateway"));
-    profile.insert("inferenceGatewayBaseUrl".into(), json!(YARPNEURO_BASE_URL));
-    profile.insert("inferenceGatewayAuthScheme".into(), json!("bearer"));
-    profile.insert("inferenceCredentialKind".into(), json!("helper-script"));
-    profile.insert("inferenceCredentialHelper".into(), json!(helper));
-    if cfg!(target_os = "windows") {
-        profile.insert("inferenceCredentialHelperWindows".into(), json!(helper));
-    }
-    profile.insert(
-        "inferenceModels".into(),
-        json!([
-            {"name":"anthropic/claude-opus-5-5","anthropicFamilyTier":"opus"},
-            {"name":"anthropic/claude-sonnet-5-5","anthropicFamilyTier":"sonnet"},
-            {"name":"anthropic/claude-haiku-5-5","anthropicFamilyTier":"haiku"}
-        ]),
-    );
-
-    let mut entries = entries;
-    if reuse {
-        for entry in &mut entries {
-            if entry.get("id").and_then(Value::as_str) == Some(profile_id.as_str())
-                && entry.get("name").and_then(Value::as_str) == Some("Bifrost")
-            {
-                entry["name"] = json!("YarpNeuro");
-            }
-        }
-    } else {
-        entries.push(json!({"id": profile_id, "name": "YarpNeuro"}));
-    }
-    meta.insert("entries".into(), Value::Array(entries));
-    meta.insert("appliedId".into(), json!(profile_id));
-    state.insert("deploymentMode".into(), json!("3p"));
-
-    let writes = vec![
-        (profile_path, json_bytes(&profile)?),
-        (meta_path, json_bytes(&meta)?),
-        (state_path, json_bytes(&state)?),
-        (marker_path, format!("{profile_id}\n").into_bytes()),
+    let paths = [
+        meta_path.clone(),
+        state_path.clone(),
+        profile_path.clone(),
+        marker_path.clone(),
+        credentials.key_path(KeyKind::ClaudeDesktop),
+        helper_path.clone(),
     ];
-    write_many_private(writes)?;
-    Ok("локальный профиль YarpNeuro выбран; откройте Claude Desktop заново".into())
+    if !current_is_yarpneuro {
+        backup_files(credentials, "claude-desktop", &paths)?;
+    }
+    let roots = [app_dir.clone(), credentials.root.clone()];
+    with_rollback(credentials, &paths, &roots, || {
+        credentials.store(KeyKind::ClaudeDesktop, key)?;
+        let helper_content = if cfg!(target_os = "windows") {
+            powershell_json_helper()
+        } else {
+            unix_json_helper()
+        };
+        write_helper(&helper_path, &helper_content)?;
+        let helper = helper_path.to_string_lossy().into_owned();
+
+        profile.insert("inferenceProvider".into(), json!("gateway"));
+        profile.insert("inferenceGatewayBaseUrl".into(), json!(YARPNEURO_BASE_URL));
+        profile.insert("inferenceGatewayAuthScheme".into(), json!("bearer"));
+        profile.insert("inferenceCredentialKind".into(), json!("helper-script"));
+        profile.insert("inferenceCredentialHelper".into(), json!(helper));
+        if cfg!(target_os = "windows") {
+            profile.insert("inferenceCredentialHelperWindows".into(), json!(helper));
+        }
+        profile.insert(
+            "inferenceModels".into(),
+            json!([
+                {"name":super::CLAUDE_MODELS[0],"anthropicFamilyTier":"opus"},
+                {"name":super::CLAUDE_MODELS[1],"anthropicFamilyTier":"sonnet"},
+                {"name":super::CLAUDE_MODELS[2],"anthropicFamilyTier":"haiku"}
+            ]),
+        );
+
+        let mut entries = entries;
+        if reuse {
+            for entry in &mut entries {
+                if entry.get("id").and_then(Value::as_str) == Some(profile_id.as_str())
+                    && entry.get("name").and_then(Value::as_str) == Some("Bifrost")
+                {
+                    entry["name"] = json!("YarpNeuro");
+                }
+            }
+        } else {
+            entries.push(json!({"id": profile_id, "name": "YarpNeuro"}));
+        }
+        meta.insert("entries".into(), Value::Array(entries));
+        meta.insert("appliedId".into(), json!(profile_id));
+        state.insert("deploymentMode".into(), json!("3p"));
+
+        let writes = vec![
+            (profile_path, json_bytes(&profile)?),
+            (meta_path, json_bytes(&meta)?),
+            (state_path, json_bytes(&state)?),
+            (marker_path, format!("{profile_id}\n").into_bytes()),
+        ];
+        write_many_private(writes)?;
+        Ok("локальный профиль YarpNeuro выбран; откройте Claude Desktop заново".into())
+    })
 }
 
 pub fn restore(credentials: &Credentials) -> Result<String, String> {
@@ -227,6 +227,47 @@ pub fn restore(credentials: &Credentials) -> Result<String, String> {
         &allowed_roots,
     )?;
     Ok("предыдущая конфигурация Claude Desktop восстановлена".into())
+}
+
+pub(super) fn inspect_configuration() -> Result<(), String> {
+    let app_dir = app_config_dir()?.join("Claude-3p");
+    let library = app_dir.join("configLibrary");
+    refuse_symlink(&app_dir)?;
+    refuse_symlink(&library)?;
+    let meta_path = library.join("_meta.json");
+    let state_path = app_dir.join("claude_desktop_config.json");
+    let meta = read_json_object(&meta_path)
+        .map_err(|error| format!("{}: {error}", meta_path.display()))?;
+    read_json_object(&state_path).map_err(|error| format!("{}: {error}", state_path.display()))?;
+    if meta
+        .get("hybridPointer")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err("Claude Desktop управляется политикой или облачной конфигурацией.".into());
+    }
+    read_entries(&meta)?;
+    match meta.get("appliedId") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(id)) if id.is_empty() => Ok(()),
+        Some(Value::String(id)) => {
+            let id = Uuid::parse_str(id).map_err(|_| {
+                "Идентификатор активного профиля Claude Desktop повреждён.".to_string()
+            })?;
+            let path = library.join(format!("{id}.json"));
+            if !path.is_file() {
+                return Err(format!("Не найден активный профиль {}", path.display()));
+            }
+            let profile =
+                read_json_object(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            if profile.get("bootstrapUrl").is_some_and(|url| {
+                !url.is_null() && url.as_str().is_none_or(|value| !value.is_empty())
+            }) {
+                return Err("Claude Desktop использует управляемую bootstrap-конфигурацию.".into());
+            }
+            Ok(())
+        }
+        _ => Err("Идентификатор активного профиля Claude Desktop имеет неизвестный формат.".into()),
+    }
 }
 
 fn read_entries(meta: &Map<String, Value>) -> Result<Vec<Value>, String> {
@@ -250,7 +291,7 @@ fn read_entries(meta: &Map<String, Value>) -> Result<Vec<Value>, String> {
     Ok(entries.clone())
 }
 
-fn app_config_dir() -> Result<PathBuf, String> {
+pub(super) fn app_config_dir() -> Result<PathBuf, String> {
     if cfg!(target_os = "windows") {
         return env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
@@ -269,7 +310,7 @@ fn app_config_dir() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn ensure_closed() -> Result<(), String> {
+pub(super) fn ensure_closed() -> Result<(), String> {
     #[cfg(unix)]
     for name in ["Claude", "claude-desktop"] {
         let status = Command::new("pgrep")
@@ -278,10 +319,14 @@ fn ensure_closed() -> Result<(), String> {
             .stderr(Stdio::null())
             .status()
             .map_err(|_| "не удалось проверить, закрыт ли Claude Desktop".to_string())?;
-        if status.success() {
-            return Err(
-                "полностью закройте Claude Desktop, включая значок в системном трее".into(),
-            );
+        match status.code() {
+            Some(0) => {
+                return Err(
+                    "полностью закройте Claude Desktop, включая значок в системном трее".into(),
+                );
+            }
+            Some(1) => (),
+            _ => return Err("не удалось проверить процессы Claude Desktop".into()),
         }
     }
     #[cfg(windows)]
@@ -293,10 +338,12 @@ fn ensure_closed() -> Result<(), String> {
             .output()
             .map_err(|_| "не удалось проверить, закрыт ли Claude Desktop".to_string())?;
         let text = String::from_utf8_lossy(&output.stdout);
-        if output.status.success()
-            && text
-                .lines()
-                .any(|line| line.starts_with(&format!("\"{name}\"")))
+        if !output.status.success() {
+            return Err("не удалось проверить процессы Claude Desktop".into());
+        }
+        if text
+            .lines()
+            .any(|line| line.starts_with(&format!("\"{name}\"")))
         {
             return Err(
                 "полностью закройте Claude Desktop, включая значок в системном трее".into(),
@@ -306,7 +353,7 @@ fn ensure_closed() -> Result<(), String> {
     Ok(())
 }
 
-fn check_policy() -> Result<(), String> {
+pub(super) fn check_policy() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if path_exists_or_link(Path::new("/etc/claude-desktop/managed-settings.json")) {
         return Err("Claude Desktop управляется системной политикой; профиль не переключён".into());

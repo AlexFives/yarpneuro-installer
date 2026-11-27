@@ -231,6 +231,22 @@ pub fn refuse_symlink(path: &Path) -> Result<(), String> {
     }
 }
 
+pub fn refuse_symlinks_within(root: &Path, path: &Path) -> Result<(), String> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| "путь выходит за пределы настроек приложения".to_string())?;
+    let mut current = root.to_path_buf();
+    refuse_symlink(&current)?;
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => current.push(part),
+            _ => return Err("путь файла конфигурации должен быть безопасным".into()),
+        }
+        refuse_symlink(&current)?;
+    }
+    Ok(())
+}
+
 fn write_new_private(path: &Path, data: &[u8]) -> Result<(), String> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -445,6 +461,16 @@ pub fn restore_files(
     target_label: &str,
     allowed_roots: &[PathBuf],
 ) -> Result<(), String> {
+    let entries = load_backup(credentials, target, target_label, allowed_roots)?;
+    apply_file_states(entries)
+}
+
+fn load_backup(
+    credentials: &Credentials,
+    target: &str,
+    target_label: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<Vec<BackupEntry>, String> {
     validate_backup_name(target)?;
     let path = credentials
         .root
@@ -469,17 +495,19 @@ pub fn restore_files(
     }
 
     let mut total_bytes = 0usize;
+    let mut seen = std::collections::HashSet::new();
     for entry in &archive.entries {
         validate_snapshot_path(&entry.path)?;
-        if !allowed_roots
-            .iter()
-            .any(|root| entry.path.starts_with(root) && entry.path.as_path() != root.as_path())
-        {
-            return Err(
-                "путь резервной копии выходит за пределы настроек выбранного приложения".into(),
-            );
+        if !seen.insert(&entry.path) {
+            return Err("резервная копия содержит повторяющиеся пути".into());
         }
-        refuse_symlink(&entry.path)?;
+        let root = allowed_roots
+            .iter()
+            .find(|root| entry.path.starts_with(root) && entry.path.as_path() != root.as_path())
+            .ok_or_else(|| {
+                "путь резервной копии выходит за пределы настроек выбранного приложения".to_string()
+            })?;
+        refuse_symlinks_within(root, &entry.path)?;
         total_bytes = total_bytes.saturating_add(entry.data.as_ref().map_or(0, Vec::len));
         if total_bytes > MAX_SNAPSHOT_BYTES {
             return Err("резервная копия слишком велика".into());
@@ -488,7 +516,82 @@ pub fn restore_files(
             return Err("резервная копия содержит неподдерживаемые права доступа".into());
         }
     }
-    apply_file_states(archive.entries)
+    Ok(archive.entries)
+}
+
+pub fn inspect_backup(
+    credentials: &Credentials,
+    target: &str,
+    target_label: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<(), String> {
+    let entries = load_backup(credentials, target, target_label, allowed_roots)?;
+    for entry in entries {
+        read_backup_entry(&entry.path)?;
+    }
+    Ok(())
+}
+
+pub fn with_rollback<T>(
+    credentials: &Credentials,
+    paths: &[PathBuf],
+    allowed_roots: &[PathBuf],
+    operation: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    for path in paths {
+        let root = allowed_roots
+            .iter()
+            .find(|root| path.starts_with(root) && path.as_path() != root.as_path())
+            .ok_or_else(|| {
+                "путь файла конфигурации выходит за пределы настроек приложения".to_string()
+            })?;
+        refuse_symlinks_within(root, path)?;
+    }
+    let suffix: String = Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .map(|value| {
+            if value.is_ascii_digit() {
+                (b'g' + (value as u8 - b'0')) as char
+            } else {
+                value
+            }
+        })
+        .collect();
+    let name = format!("attempt-{suffix}");
+    backup_files(credentials, &name, paths)?;
+    let archive = credentials
+        .root
+        .join("backups")
+        .join(format!("{name}.json"));
+    match operation() {
+        Ok(value) => {
+            fs::remove_file(&archive).map_err(|_| {
+                format!(
+                    "Настройка выполнена, но не удалось удалить временную копию {}",
+                    archive.display()
+                )
+            })?;
+            Ok(value)
+        }
+        Err(error) => match restore_files(credentials, &name, "текущей попытки", allowed_roots)
+        {
+            Ok(()) => {
+                if fs::remove_file(&archive).is_err() {
+                    return Err(format!(
+                        "{error}; настройки восстановлены, временная копия сохранена в {}",
+                        archive.display()
+                    ));
+                }
+                Err(format!("{error}; настройки до этой попытки восстановлены"))
+            }
+            Err(_) => Err(format!(
+                "{error}; не удалось полностью вернуть настройки. Временная копия сохранена в {}",
+                archive.display()
+            )),
+        },
+    }
 }
 
 fn validate_backup_name(name: &str) -> Result<(), String> {
@@ -611,10 +714,10 @@ fn apply_file_states(states: Vec<BackupEntry>) -> Result<(), String> {
         };
         let result = result.and_then(|()| set_saved_mode(&item.state));
         if let Err(error) = result {
-            let restored = prepared[..=index]
-                .iter()
-                .rev()
-                .all(|changed| apply_saved_state(&changed.previous).is_ok());
+            let mut restored = true;
+            for changed in prepared[..=index].iter().rev() {
+                restored &= apply_saved_state(&changed.previous).is_ok();
+            }
             for leftover in &prepared[index..] {
                 if let Some(path) = &leftover.temporary {
                     let _ = fs::remove_file(path);
@@ -720,6 +823,140 @@ mod backup_tests {
 
         assert!(error.contains("путь резервной копии"));
         assert_eq!(fs::read(&outside).unwrap(), b"keep me");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_rejects_a_symlinked_directory_inside_the_target() {
+        use std::os::unix::fs::symlink;
+        let root = test_root();
+        let app = root.join("app");
+        let outside = root.join("outside");
+        let private = root.join("private");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::create_dir_all(&private).unwrap();
+        let target = outside.join("sub/settings.json");
+        fs::write(&target, b"original").unwrap();
+        symlink(&outside, app.join("linked")).unwrap();
+        let credentials = Credentials { root: private };
+        backup_files(
+            &credentials,
+            "unit",
+            &[app.join("linked/sub/settings.json")],
+        )
+        .unwrap();
+        fs::write(&target, b"current").unwrap();
+
+        let inspection = inspect_backup(&credentials, "unit", "test", std::slice::from_ref(&app));
+        let result = restore_files(&credentials, "unit", "test", &[app]);
+
+        assert!(inspection.is_err());
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"current");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inspection_rejects_missing_backup_without_creating_directories() {
+        let root = test_root();
+        let credentials = Credentials {
+            root: root.join("private"),
+        };
+
+        let result = inspect_backup(
+            &credentials,
+            "unit",
+            "test target",
+            std::slice::from_ref(&root),
+        );
+
+        assert!(result.is_err());
+        assert!(!credentials.root.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inspection_rejects_backup_for_a_different_profile_without_restoring_it() {
+        let root = test_root();
+        let private = root.join("private");
+        let outside = root.join("outside.json");
+        let app = root.join("app");
+        fs::create_dir_all(&private).unwrap();
+        fs::create_dir_all(&app).unwrap();
+        fs::write(&outside, b"before").unwrap();
+        let credentials = Credentials { root: private };
+        backup_files(&credentials, "unit", std::slice::from_ref(&outside)).unwrap();
+        fs::write(&outside, b"after").unwrap();
+
+        let result = inspect_backup(&credentials, "unit", "test target", &[app]);
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"after");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_installation_restores_the_state_before_the_attempt() {
+        let root = test_root();
+        let app = root.join("app");
+        let private = root.join("private");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&private).unwrap();
+        let config = app.join("settings.json");
+        let created = app.join("generated.json");
+        fs::write(&config, b"before attempt").unwrap();
+        let credentials = Credentials {
+            root: private.clone(),
+        };
+
+        let result: Result<(), String> = with_rollback(
+            &credentials,
+            &[config.clone(), created.clone()],
+            &[app, private],
+            || {
+                fs::write(&config, b"partially modified").unwrap();
+                fs::write(&created, b"new file").unwrap();
+                Err("installation failed".into())
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(&config).unwrap(), b"before attempt");
+        assert!(!created.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_attempt_keeps_the_original_restore_backup() {
+        let root = test_root();
+        let app = root.join("app");
+        let private = root.join("private");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&private).unwrap();
+        let config = app.join("settings.json");
+        fs::write(&config, b"original provider").unwrap();
+        let credentials = Credentials {
+            root: private.clone(),
+        };
+        backup_files(&credentials, "unit", std::slice::from_ref(&config)).unwrap();
+        fs::write(&config, b"current provider").unwrap();
+
+        let result: Result<(), String> = with_rollback(
+            &credentials,
+            std::slice::from_ref(&config),
+            &[app.clone(), private],
+            || {
+                fs::write(&config, b"failed update").unwrap();
+                Err("failed".into())
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(&config).unwrap(), b"current provider");
+        restore_files(&credentials, "unit", "test", &[app]).unwrap();
+        assert_eq!(fs::read(&config).unwrap(), b"original provider");
         fs::remove_dir_all(root).unwrap();
     }
 }

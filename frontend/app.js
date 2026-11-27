@@ -1,188 +1,271 @@
-const form = document.querySelector("#setup-form");
-const targets = [
-  ["chatgpt-desktop", "chatgptDesktop"],
-  ["claude-desktop", "claudeDesktop"],
-  ["codex-cli", "codexCli"],
-  ["claude-code-cli", "claudeCodeCli"],
-];
-const apiKeyInput = document.querySelector("#api-key");
-const toggleKeyButton = document.querySelector("#toggle-key");
-const configureButton = document.querySelector("#configure-button");
-const restoreButton = document.querySelector("#restore-button");
-const selectionHint = document.querySelector("#selection-hint");
-const status = document.querySelector("#status");
-const results = document.querySelector("#results");
-const confirmationDialog = document.querySelector("#confirmation-dialog");
-const confirmationTitle = document.querySelector("#confirmation-title");
-const confirmationMessage = document.querySelector("#confirmation-message");
-const confirmButton = document.querySelector("#confirm-action");
-const cancelButton = document.querySelector("#cancel-confirmation");
+const screens = Object.fromEntries(["welcome", "key", "target", "checks", "working", "done"].map(name => [name, document.querySelector(`#${name}-screen`)]));
+const keyInput = document.querySelector("#api-key");
+const keyButton = document.querySelector("#validate-key");
+const keyStatus = document.querySelector("#key-status");
+const targetButton = document.querySelector("#target-continue");
+const operationButton = document.querySelector("#run-operation");
+const retryButton = document.querySelector("#retry-checks");
+const checksList = document.querySelector("#checks-list");
+const checksStatus = document.querySelector("#checks-status");
+const confirmation = document.querySelector("#confirmation-dialog");
+const errorDialog = document.querySelector("#error-dialog");
 
-let isRunning = false;
-let pendingAction = null;
-let pendingKey = "";
+let mode = "install";
+let selectedTarget = "";
+let executable = "";
+let checkingGeneration = 0;
+let keyGeneration = 0;
+let busy = false;
+let operationPending = false;
 
-function selectedTargets() {
-  return Object.fromEntries(
-    targets.map(([id, name]) => [name, document.getElementById(id).checked]),
-  );
+function showScreen(name) {
+  for (const [screenName, element] of Object.entries(screens)) element.hidden = screenName !== name;
+  window.scrollTo(0, 0);
 }
 
-function selectionCount() {
-  return targets.reduce(
-    (count, [id]) => count + Number(document.getElementById(id).checked),
-    0,
-  );
+function invoke(command, args = {}) {
+  if (!window.__TAURI__?.core?.invoke) return Promise.reject(new Error("Не удалось подключиться к установщику. Перезапустите приложение."));
+  return window.__TAURI__.core.invoke(command, args);
 }
 
-function updateFormState() {
-  const count = selectionCount();
-  configureButton.disabled = isRunning || count === 0;
-  restoreButton.disabled = isRunning || count === 0;
-  apiKeyInput.disabled = isRunning;
-  toggleKeyButton.disabled = isRunning;
-
-  for (const [id] of targets) {
-    document.getElementById(id).disabled = isRunning;
-  }
-
-  selectionHint.textContent = count === 0
-    ? "Выберите одно или несколько приложений."
-    : `Выбрано приложений: ${count}.`;
+function setKeyState() {
+  keyButton.disabled = busy || keyInput.value.trim().length === 0;
+  keyInput.disabled = busy;
+  document.querySelector("#toggle-key").disabled = busy;
 }
 
-function setStatus(message, kind = "") {
-  status.textContent = message;
-  status.className = kind ? `status status--${kind}` : "status";
+function selectMode(nextMode) {
+  mode = nextMode;
+  selectedTarget = "";
+  executable = "";
+  for (const input of document.querySelectorAll('input[name="target"]')) input.checked = false;
+  targetButton.disabled = true;
+  document.querySelector("#target-intro").textContent = mode === "restore"
+    ? "Выберите приложение, для которого нужно вернуть предыдущие настройки."
+    : "Выберите одно приложение для подключения к YarpNeuro.";
+  showScreen("target");
 }
 
-function renderReport(report, action) {
-  results.replaceChildren();
-
-  for (const item of report.items ?? []) {
-    const row = document.createElement("li");
-    row.className = item.success
-      ? "result-item"
-      : "result-item result-item--error";
-    row.textContent = `${item.target} — ${item.message}`;
-    results.append(row);
-  }
-
-  if (results.childElementCount === 0) {
-    setStatus("Установщик не вернул результат. Повторите попытку.", "error");
-    return;
-  }
-
-  const hasFailure = (report.items ?? []).some((item) => !item.success);
-  const operation = action === "restore" ? "Восстановление" : "Настройка";
-  setStatus(
-    hasFailure ? `${operation} завершилась с ошибкой.` : `${operation} завершена.`,
-    hasFailure ? "error" : "success",
-  );
+function cancelKeyCheck() {
+  keyGeneration++;
+  busy = false;
+  keyStatus.textContent = "";
+  setKeyState();
 }
 
-function openConfirmation(action, key = "") {
-  pendingAction = action;
-  pendingKey = key;
-  if (action === "configure") {
-    confirmationTitle.textContent = "Настроить выбранные приложения?";
-    confirmationMessage.textContent =
-      "Текущая конфигурация будет перезаписана. Если сейчас нет подключения к YarpNeuro, установщик сохранит её дамп — его можно будет вернуть кнопкой «Вернуть конфигурацию». Готовы продолжить?";
+function appendHelpLink(parent, link) {
+  const anchor = document.createElement("a");
+  anchor.href = link.url;
+  anchor.textContent = link.label;
+  anchor.addEventListener("click", event => {
+    event.preventDefault();
+    invoke("open_help_link", {url: link.url}).catch(() => {
+      checksStatus.textContent = "Не удалось открыть ссылку. Скопируйте её адрес и откройте в браузере.";
+    });
+  });
+  parent.append(anchor);
+}
+
+function renderCheck(item, state, result = {}) {
+  const icon = item.querySelector(".check-icon");
+  icon.className = `check-icon ${state}`;
+  icon.replaceChildren();
+  if (state === "running") {
+    const spinner = document.createElement("span");
+    spinner.className = "spinner";
+    icon.append(spinner);
+    icon.setAttribute("aria-label", "Проверка выполняется");
   } else {
-    confirmationTitle.textContent = "Вернуть предыдущую конфигурацию?";
-    confirmationMessage.textContent =
-      "Конфигурация YarpNeuro будет удалена для выбранных приложений, а на её место вернётся сохранённый дамп. Если копии нет, для приложения будет показана ошибка. Готовы продолжить?";
+    icon.textContent = state === "success" ? "✓" : state === "failure" ? "✕" : "·";
+    icon.setAttribute("aria-label", state === "success" ? "Проверка пройдена" : state === "failure" ? "Проверка не пройдена" : "Ожидает проверки");
   }
-  confirmationDialog.showModal();
+  const detail = item.querySelector(".check-detail");
+  detail.replaceChildren();
+  if (result.message) {
+    const message = document.createElement("p");
+    message.textContent = result.message;
+    detail.append(message);
+  }
+  if (result.solution) {
+    const solution = document.createElement("p");
+    solution.textContent = result.solution;
+    detail.append(solution);
+  }
+  for (const link of result.links ?? []) appendHelpLink(detail, link);
+  if (result.allowExecutable) {
+    const field = document.createElement("div");
+    field.className = "path-field";
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.id = `executable-${item.dataset.id}`;
+    input.className = "path-input";
+    input.value = executable;
+    input.placeholder = "Абсолютный путь к программе";
+    label.htmlFor = input.id;
+    label.textContent = "Путь к исполняемому файлу";
+    const apply = document.createElement("button");
+    apply.type = "button";
+    apply.className = "secondary-button";
+    apply.textContent = "Использовать путь";
+    apply.addEventListener("click", () => { executable = input.value.trim(); startChecks(); });
+    field.append(label, input, apply);
+    detail.append(field);
+  }
 }
 
-async function runAction(action, key = "") {
-  if (!window.__TAURI__?.core?.invoke) {
-    apiKeyInput.value = "";
-    setStatus("Не удалось подключиться к установщику. Перезапустите приложение.", "error");
-    return;
-  }
-
-  isRunning = true;
-  results.replaceChildren();
-  setStatus(action === "restore" ? "Восстанавливаем конфигурацию…" : "Настраиваем выбранные приложения…");
-  updateFormState();
-
-  let submittedKey = key;
+async function startChecks() {
+  const generation = ++checkingGeneration;
+  operationButton.disabled = true;
+  retryButton.hidden = true;
+  checksStatus.textContent = "";
+  checksList.replaceChildren();
+  document.querySelector("#checks-title").textContent = mode === "restore" ? "Проверяем восстановление" : "Проверяем готовность";
+  document.querySelector("#checks-intro").textContent = mode === "restore" ? "Проверим резервную копию и доступ к настройкам." : "Проверим приложение и условия для настройки.";
+  operationButton.textContent = mode === "restore" ? "Восстановить конфигурацию" : "Установить конфигурацию";
+  showScreen("checks");
   try {
-    const report = action === "restore"
-      ? await window.__TAURI__.core.invoke("restore_configuration", {
-        selection: selectedTargets(),
-      })
-      : await window.__TAURI__.core.invoke("configure_installer", {
-        selection: selectedTargets(),
-        key: submittedKey,
-      });
-    renderReport(report, action);
+    const specs = await invoke("list_checks", {target: selectedTarget, action: mode});
+    if (generation !== checkingGeneration) return;
+    const rows = specs.map(spec => {
+      const item = document.createElement("li");
+      item.className = "check-item";
+      item.dataset.id = spec.id;
+      const heading = document.createElement("div");
+      heading.className = "check-heading";
+      const icon = document.createElement("span");
+      icon.className = "check-icon";
+      const title = document.createElement("span");
+      title.textContent = spec.title;
+      const detail = document.createElement("div");
+      detail.className = "check-detail";
+      heading.append(icon, title);
+      item.append(heading, detail);
+      checksList.append(item);
+      renderCheck(item, "pending");
+      return item;
+    });
+    let failed = specs.length === 0;
+    for (let index = 0; index < specs.length; index++) {
+      if (generation !== checkingGeneration) return;
+      renderCheck(rows[index], "running");
+      let result;
+      try {
+        result = await invoke("run_check", {target: selectedTarget, action: mode, checkId: specs[index].id, key: mode === "install" && specs[index].id === "models" ? keyInput.value : null, executable: executable || null});
+      } catch (error) {
+        result = {success: false, message: typeof error === "string" ? error : "Не удалось выполнить проверку.", solution: "Повторите проверку или перезапустите установщик."};
+      }
+      if (generation !== checkingGeneration) return;
+      renderCheck(rows[index], result.success ? "success" : "failure", result);
+      failed ||= !result.success;
+    }
+    operationButton.disabled = failed;
+    retryButton.hidden = !failed;
+    if (specs.length === 0) checksStatus.textContent = "Не удалось получить список проверок. Повторите попытку.";
   } catch {
-    const operation = action === "restore" ? "восстановить конфигурацию" : "выполнить настройку";
-    setStatus(`Не удалось ${operation}. Закройте установщик и попробуйте снова.`, "error");
-  } finally {
-    submittedKey = "";
-    apiKeyInput.value = "";
-    isRunning = false;
-    updateFormState();
+    if (generation !== checkingGeneration) return;
+    checksStatus.textContent = "Не удалось запустить проверки. Перезапустите приложение или повторите попытку.";
+    retryButton.hidden = false;
   }
 }
 
-for (const [id] of targets) {
-  document.getElementById(id).addEventListener("change", updateFormState);
+document.querySelector("#start").addEventListener("click", () => showScreen("key"));
+for (const button of document.querySelectorAll("[data-back]")) {
+  button.addEventListener("click", () => {
+    checkingGeneration++;
+    if (!screens.key.hidden) cancelKeyCheck();
+    if (button.dataset.back === "checks") startChecks();
+    else showScreen(button.dataset.back);
+  });
 }
-
-toggleKeyButton.addEventListener("click", () => {
-  const showKey = apiKeyInput.type === "password";
-  apiKeyInput.type = showKey ? "text" : "password";
-  toggleKeyButton.textContent = showKey ? "Скрыть" : "Показать";
-  toggleKeyButton.setAttribute("aria-pressed", String(showKey));
-  apiKeyInput.focus();
+keyInput.addEventListener("input", () => { keyStatus.textContent = ""; setKeyState(); });
+document.querySelector("#toggle-key").addEventListener("click", event => {
+  const show = keyInput.type === "password";
+  keyInput.type = show ? "text" : "password";
+  event.currentTarget.textContent = show ? "Скрыть" : "Показать";
+  event.currentTarget.setAttribute("aria-pressed", String(show));
 });
-
-form.addEventListener("submit", (event) => {
+document.querySelector("#key-form").addEventListener("submit", async event => {
   event.preventDefault();
-  if (isRunning) return;
-
-  const key = apiKeyInput.value;
-  if (key.trim().length === 0 || key.trim() !== key) {
-    setStatus("Введите ключ без пробелов в начале и конце.", "error");
-    apiKeyInput.focus();
+  if (busy || !keyInput.value.trim()) return;
+  if (keyInput.value.trim() !== keyInput.value || /[\u0000-\u001f\u007f]/.test(keyInput.value)) {
+    keyStatus.textContent = "Введите ключ без пробелов в начале и конце и без переводов строк.";
     return;
   }
-
-  if (selectionCount() === 0) {
-    setStatus("Выберите хотя бы одно приложение.", "error");
-    return;
+  busy = true;
+  const generation = ++keyGeneration;
+  setKeyState();
+  keyStatus.textContent = "Проверяем ключ…";
+  try {
+    const result = await invoke("validate_api_key", {key: keyInput.value});
+    if (generation !== keyGeneration) return;
+    if (result.success) { keyStatus.textContent = ""; selectMode("install"); }
+    else keyStatus.textContent = result.message;
+  } catch {
+    if (generation === keyGeneration) keyStatus.textContent = "Не удалось проверить ключ. Проверьте соединение и повторите попытку.";
+  } finally { if (generation === keyGeneration) { busy = false; setKeyState(); } }
+});
+document.querySelector("#choose-restore").addEventListener("click", () => { cancelKeyCheck(); selectMode("restore"); });
+for (const input of document.querySelectorAll('input[name="target"]')) input.addEventListener("change", () => {
+  selectedTarget = input.value;
+  executable = "";
+  targetButton.disabled = false;
+});
+targetButton.addEventListener("click", () => { if (selectedTarget) startChecks(); });
+retryButton.addEventListener("click", startChecks);
+operationButton.addEventListener("click", () => {
+  if (operationButton.disabled) return;
+  document.querySelector("#confirmation-title").textContent = mode === "restore" ? "Восстановить конфигурацию?" : "Установить конфигурацию?";
+  document.querySelector("#confirmation-message").textContent = mode === "restore"
+    ? "Файлы будут возвращены к состоянию на момент резервного копирования. Изменения, внесённые после него, могут быть потеряны."
+    : `Настройки выбранного приложения будут изменены. При первом подключении прежняя конфигурация сохраняется для восстановления.${selectedTarget === "codex" ? " ChatGPT Desktop и Codex CLI используют общие настройки; обычный Chat и облачный Work не переключаются." : ""}`;
+  document.querySelector("#confirm-action").textContent = mode === "restore" ? "Восстановить" : "Установить";
+  confirmation.showModal();
+});
+document.querySelector("#cancel-confirmation").addEventListener("click", () => confirmation.close());
+document.querySelector("#working-back").addEventListener("click", () => {
+  if (!operationPending) return;
+  showScreen("checks");
+  operationButton.disabled = true;
+  retryButton.hidden = true;
+  document.querySelector('#checks-screen [data-back]').disabled = true;
+  const spinner = document.createElement("span");
+  spinner.className = "spinner";
+  spinner.setAttribute("aria-hidden", "true");
+  checksStatus.classList.add("status--running");
+  checksStatus.replaceChildren(spinner, document.createTextNode(mode === "restore" ? " Восстановление продолжается…" : " Установка продолжается…"));
+});
+document.querySelector("#confirm-action").addEventListener("click", async () => {
+  confirmation.close();
+  operationPending = true;
+  document.querySelector("#working-title").textContent = mode === "restore" ? "Выполняется восстановление" : "Выполняется установка";
+  showScreen("working");
+  try {
+    const command = mode === "restore" ? "restore_configuration" : "configure_installer";
+    const args = {target: selectedTarget, executable: executable || null};
+    if (mode === "install") args.key = keyInput.value;
+    const report = await invoke(command, args);
+    const failure = report.items?.find(item => !item.success);
+    if (failure || !report.items?.length) throw new Error(failure?.message ?? "Установщик не вернул результат.");
+    document.querySelector("#done-message").textContent = report.items[0].message;
+    showScreen("done");
+  } catch (error) {
+    document.querySelector("#operation-error").textContent = typeof error === "string" ? error : (error.message || "Не удалось выполнить действие.");
+    showScreen("checks");
+    errorDialog.showModal();
+  } finally {
+    operationPending = false;
+    document.querySelector('#checks-screen [data-back]').disabled = false;
+    checksStatus.classList.remove("status--running");
+    checksStatus.textContent = "";
   }
-
-  openConfirmation("configure", key);
 });
-
-restoreButton.addEventListener("click", () => {
-  if (isRunning) return;
-  if (selectionCount() === 0) {
-    setStatus("Выберите хотя бы одно приложение.", "error");
-    return;
-  }
-  openConfirmation("restore");
+document.querySelector("#error-ok").addEventListener("click", () => { errorDialog.close(); startChecks(); });
+errorDialog.addEventListener("cancel", event => event.preventDefault());
+document.querySelector("#finish").addEventListener("click", () => {
+  checkingGeneration++;
+  keyInput.value = "";
+  keyStatus.textContent = "";
+  setKeyState();
+  showScreen("welcome");
 });
-
-confirmButton.addEventListener("click", async () => {
-  const action = pendingAction;
-  const key = pendingKey;
-  pendingAction = null;
-  pendingKey = "";
-  confirmationDialog.close();
-  if (action) await runAction(action, key);
-});
-
-cancelButton.addEventListener("click", () => confirmationDialog.close());
-confirmationDialog.addEventListener("close", () => {
-  pendingAction = null;
-  pendingKey = "";
-});
-
-updateFormState();
+setKeyState();

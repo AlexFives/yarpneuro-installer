@@ -4,6 +4,8 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -74,20 +76,60 @@ jobs:
           tar -czf "artifacts/yarpneuro-installer-${ARTIFACT_SUFFIX}.tar.gz" \
             -C "target/${RUST_TARGET}/release" yarpneuro-installer
 
-      - name: Upload Windows executable
+      - name: Prepare Windows executable
         if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          Copy-Item "target/$env:RUST_TARGET/release/yarpneuro-installer.exe" `
+            "artifacts/yarpneuro-installer-$($env:ARTIFACT_SUFFIX).exe"
+
+      - name: Upload executable
         uses: actions/upload-artifact@v7
         with:
           name: yarpneuro-installer-${{ matrix.artifact_suffix }}
-          path: target/${{ matrix.target }}/release/yarpneuro-installer.exe
+          path: artifacts/*
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload Unix executable archive
-        if: runner.os != 'Windows'
-        uses: actions/upload-artifact@v7
+  publish-release:
+    name: Attach executables to release
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
         with:
-          name: yarpneuro-installer-${{ matrix.artifact_suffix }}
-          path: artifacts/yarpneuro-installer-${{ matrix.artifact_suffix }}.tar.gz
-          if-no-files-found: error
-          retention-days: 30
+          pattern: yarpneuro-installer-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Upload release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          assets=(
+            artifacts/yarpneuro-installer-windows-x86_64.exe
+            artifacts/yarpneuro-installer-windows-arm64.exe
+            artifacts/yarpneuro-installer-macos-x86_64.tar.gz
+            artifacts/yarpneuro-installer-macos-arm64.tar.gz
+            artifacts/yarpneuro-installer-linux-x86_64.tar.gz
+            artifacts/yarpneuro-installer-linux-arm64.tar.gz
+          )
+          for asset in "${assets[@]}"; do
+            if [[ ! -s "$asset" ]]; then
+              printf 'Missing or empty release asset: %s\n' "$asset" >&2
+              exit 1
+            fi
+          done
+          gh release upload "$RELEASE_TAG" "${assets[@]}"

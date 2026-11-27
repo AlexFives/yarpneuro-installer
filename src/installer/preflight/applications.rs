@@ -1,0 +1,234 @@
+use super::super::{codex, credentials};
+use super::Target;
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+pub(super) fn check_installed(target: Target, executable: Option<&str>) -> Result<(), String> {
+    match target {
+        Target::Codex => codex::check_engine(executable),
+        Target::ClaudeCode => {
+            let candidates = cli_candidates(executable)?;
+            let mut error = "Claude Code CLI не найден.".to_string();
+            for path in candidates {
+                match check_claude_cli(&path) {
+                    Ok(()) => return Ok(()),
+                    Err(reason) => error = reason,
+                }
+            }
+            Err(error)
+        }
+        Target::ClaudeDesktop => {
+            if let Some(path) = executable {
+                return validate_executable(Path::new(path));
+            }
+            #[cfg(windows)]
+            if desktop_package_present() {
+                return Ok(());
+            }
+            if desktop_candidates()?
+                .iter()
+                .any(|path| validate_executable(path).is_ok())
+            {
+                Ok(())
+            } else {
+                Err("Claude Desktop не найден.".into())
+            }
+        }
+    }
+}
+
+fn cli_candidates(explicit: Option<&str>) -> Result<Vec<PathBuf>, String> {
+    if let Some(path) = explicit {
+        let path = PathBuf::from(path);
+        validate_executable(&path)?;
+        return Ok(vec![path]);
+    }
+    let mut directories = vec![credentials::home_dir()?.join(".local/bin")];
+    if let Some(path) = env::var_os("PATH") {
+        directories.extend(env::split_paths(&path));
+    }
+    #[cfg(windows)]
+    directories.retain(|path| {
+        !path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .replace('/', "\\")
+            .ends_with("\\microsoft\\windowsapps")
+    });
+    let names: &[&str] = if cfg!(windows) {
+        &["claude.exe", "claude.cmd", "claude.bat"]
+    } else {
+        &["claude"]
+    };
+    Ok(directories
+        .into_iter()
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .filter(|path| validate_executable(path).is_ok())
+        .collect())
+}
+
+fn check_claude_cli(path: &Path) -> Result<(), String> {
+    let mut command = Command::new(path);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    credentials::suppress_console_window(&mut command);
+    let mut child = command
+        .spawn()
+        .map_err(|_| "Claude Code CLI не удалось запустить.".to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let output = child
+                    .wait_with_output()
+                    .map_err(|_| "Не удалось прочитать версию Claude Code CLI.".to_string())?;
+                let text = format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                if status.success() && text.to_ascii_lowercase().contains("claude code") {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "{} не подтвердил версию Claude Code CLI.",
+                    path.display()
+                ));
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Claude Code CLI не ответил за 10 секунд.".into());
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Не удалось проверить Claude Code CLI.".into());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn desktop_package_present() -> bool {
+    let mut command = Command::new("powershell.exe");
+    credentials::suppress_console_window(&mut command);
+    command.args(["-NoProfile", "-NonInteractive", "-Command", "if (@(Get-AppxPackage -Name Claude -ErrorAction SilentlyContinue).Count -gt 0) { exit 0 } else { exit 1 }"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
+}
+
+fn desktop_candidates() -> Result<Vec<PathBuf>, String> {
+    let home = credentials::home_dir()?;
+    let mut paths = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        paths.extend([
+            PathBuf::from("/Applications/Claude.app/Contents/MacOS/Claude"),
+            home.join("Applications/Claude.app/Contents/MacOS/Claude"),
+        ]);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        paths.extend([
+            PathBuf::from("/usr/bin/claude-desktop"),
+            PathBuf::from("/opt/Claude/claude-desktop"),
+            home.join(".local/bin/claude-desktop"),
+        ]);
+    }
+    #[cfg(windows)]
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        let local = PathBuf::from(local);
+        paths.extend([
+            local.join("Programs/Claude/Claude.exe"),
+            local.join("Claude/Claude.exe"),
+            local.join("Microsoft/WindowsApps/Claude.exe"),
+        ]);
+    }
+    if let Some(path) = resolve_executable(
+        None,
+        if cfg!(windows) {
+            &["Claude.exe", "claude-desktop.exe"]
+        } else {
+            &["claude-desktop"]
+        },
+    ) {
+        paths.push(path);
+    }
+    let _ = home;
+    Ok(paths)
+}
+
+fn resolve_executable(explicit: Option<&str>, names: &[&str]) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        let path = PathBuf::from(path);
+        return validate_executable(&path).ok().map(|_| path);
+    }
+    let mut paths: Vec<PathBuf> = env::var_os("PATH")
+        .map(|value| env::split_paths(&value).collect())
+        .unwrap_or_default();
+    if let Ok(home) = credentials::home_dir() {
+        paths.push(home.join(".local/bin"));
+    }
+    paths
+        .into_iter()
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|path| validate_executable(path).is_ok())
+}
+
+fn validate_executable(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() || !path.is_file() {
+        return Err("Исполняемый файл не найден. Укажите абсолютный путь к программе.".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(path)
+            .map_err(|_| "Не удалось прочитать файл приложения.".to_string())?
+            .permissions()
+            .mode()
+            & 0o111
+            == 0
+        {
+            return Err("У файла приложения нет права на запуск.".into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_helpers(target: Target) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        if !Path::new("/bin/sh").is_file() || !Path::new("/bin/cat").is_file() {
+            return Err("Не найдены /bin/sh или /bin/cat.".into());
+        }
+        if target == Target::ClaudeDesktop && resolve_executable(None, &["awk"]).is_none() {
+            return Err("Не найдена системная программа awk.".into());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let root = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
+        let helper = match target {
+            Target::Codex | Target::ClaudeDesktop => {
+                root.join("System32/WindowsPowerShell/v1.0/powershell.exe")
+            }
+            Target::ClaudeCode => root.join("System32/cmd.exe"),
+        };
+        if !helper.is_file() {
+            return Err(format!(
+                "Не найден системный компонент {}",
+                helper.display()
+            ));
+        }
+    }
+    let _ = target;
+    Ok(())
+}

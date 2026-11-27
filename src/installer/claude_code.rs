@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 
 use super::credentials::{
     Credentials, KeyKind, backup_files, home_dir, read_json_object, refuse_symlink, restore_files,
-    write_private,
+    with_rollback, write_private,
 };
 
 const OVERRIDES: &[&str] = &[
@@ -76,15 +76,15 @@ pub fn configure(credentials: &Credentials, key: &str) -> Result<String, String>
     env_values.insert("ANTHROPIC_BASE_URL".into(), json!(YARPNEURO_BASE_URL));
     env_values.insert(
         "ANTHROPIC_DEFAULT_OPUS_MODEL".into(),
-        json!("anthropic/claude-opus-5-5"),
+        json!(super::CLAUDE_MODELS[0]),
     );
     env_values.insert(
         "ANTHROPIC_DEFAULT_SONNET_MODEL".into(),
-        json!("anthropic/claude-sonnet-5-5"),
+        json!(super::CLAUDE_MODELS[1]),
     );
     env_values.insert(
         "ANTHROPIC_DEFAULT_HAIKU_MODEL".into(),
-        json!("anthropic/claude-haiku-5-5"),
+        json!(super::CLAUDE_MODELS[2]),
     );
 
     settings.insert("env".into(), Value::Object(env_values));
@@ -97,9 +97,14 @@ pub fn configure(credentials: &Credentials, key: &str) -> Result<String, String>
     settings.insert("apiKeyHelper".into(), json!(helper));
 
     let encoded_settings = format!("{}\n", Value::Object(settings));
-    credentials.store(KeyKind::ClaudeCode, key)?;
-    write_private(&settings_path, encoded_settings.as_bytes())?;
-    Ok("настройки сохранены; проверьте подключение в новом сеансе".into())
+    let key_path = credentials.key_path(KeyKind::ClaudeCode);
+    let paths = [settings_path.clone(), key_path];
+    let roots = [config_dir, credentials.root.clone()];
+    with_rollback(credentials, &paths, &roots, || {
+        credentials.store(KeyKind::ClaudeCode, key)?;
+        write_private(&settings_path, encoded_settings.as_bytes())?;
+        Ok("настройки сохранены; проверьте подключение в новом сеансе".into())
+    })
 }
 
 pub fn restore(credentials: &Credentials) -> Result<String, String> {
@@ -114,7 +119,7 @@ pub fn restore(credentials: &Credentials) -> Result<String, String> {
     Ok("предыдущая конфигурация Claude Code CLI восстановлена".into())
 }
 
-fn config_dir() -> Result<PathBuf, String> {
+pub(super) fn config_dir() -> Result<PathBuf, String> {
     let config_dir = match env::var_os("CLAUDE_CONFIG_DIR") {
         Some(value) => {
             let path = PathBuf::from(value);
@@ -142,7 +147,7 @@ fn is_yarpneuro(settings: &Map<String, Value>) -> bool {
     base_url == YARPNEURO_BASE_URL
 }
 
-fn check_environment() -> Result<(), String> {
+pub(super) fn check_environment() -> Result<(), String> {
     for name in OVERRIDES {
         if env::var(name).is_ok_and(|value| !value.is_empty()) {
             return Err(format!(

@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::credentials::{
     Credentials, KeyKind, backup_files, ensure_directory, home_dir, key_helper_paths,
-    refuse_symlink, restore_files, write_helper, write_private,
+    refuse_symlink, restore_files, with_rollback, write_helper, write_private,
 };
 
 const GATEWAY_BASE_URL: &str = "https://neuro.tfcp.ru/v1";
@@ -52,41 +52,6 @@ impl ModelType {
 #[derive(Clone)]
 struct Engine {
     path: PathBuf,
-}
-
-fn fetch_gateway_model_ids(key: &str) -> Result<Vec<String>, String> {
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|_| "не удалось подготовить запрос списка моделей YarpNeuro".to_string())?;
-    let response = client
-        .get(format!("{GATEWAY_BASE_URL}/models"))
-        .header("x-bf-vk", key)
-        .send()
-        .map_err(|_| "не удалось получить список моделей YarpNeuro".to_string())?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!(
-            "YarpNeuro вернул HTTP {status} при получении списка моделей; проверьте API-ключ"
-        ));
-    }
-    let response: Value = response
-        .json()
-        .map_err(|_| "ответ списка моделей YarpNeuro имеет неизвестный формат".to_string())?;
-    let data = response
-        .get("data")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "ответ /models не содержит списка моделей data".to_string())?;
-    let model_ids: Vec<_> = data
-        .iter()
-        .filter_map(|model| model.get("id").and_then(Value::as_str))
-        .map(str::to_string)
-        .collect();
-    if model_ids.is_empty() {
-        return Err("эндпоинт /models не вернул модели".into());
-    }
-    Ok(model_ids)
 }
 
 fn parse_model_slug(value: &str) -> Option<(ModelType, Vec<u64>)> {
@@ -127,7 +92,7 @@ fn compare_versions(left: &[u64], right: &[u64]) -> Ordering {
     Ordering::Equal
 }
 
-fn latest_openai_models(model_ids: &[String]) -> Result<Vec<String>, String> {
+pub(super) fn latest_openai_models(model_ids: &[String]) -> Result<Vec<String>, String> {
     let mut latest: [Option<(String, Vec<u64>)>; 4] = std::array::from_fn(|_| None);
     for model_id in model_ids.iter().filter(|id| id.starts_with("openai/")) {
         let Some((model_type, version)) = parse_model_slug(model_id) else {
@@ -164,9 +129,10 @@ fn latest_openai_models(model_ids: &[String]) -> Result<Vec<String>, String> {
 }
 
 pub fn configure(
-    selection: super::TargetSelection,
+    _selection: super::TargetSelection,
     credentials: &Credentials,
     key: &str,
+    executable: Option<&str>,
 ) -> Result<String, String> {
     check_environment()?;
     let codex_home = codex_home()?;
@@ -175,24 +141,7 @@ pub fn configure(
         refuse_symlink(&codex_home.join(name))?;
     }
 
-    let cli = if selection.codex_cli {
-        let engine = find_cli_engine()?;
-        assert_version(&engine)?;
-        Some(engine)
-    } else {
-        None
-    };
-    let engine = if selection.chatgpt_desktop {
-        if let Some(cli) = cli.clone() {
-            cli
-        } else {
-            find_desktop_engine()?.or(find_path_engine()?)
-                .ok_or_else(|| "не найден компонент Codex. Откройте ChatGPT Desktop один раз или задайте YARPNEURO_CODEX_EXECUTABLE".to_string())?
-        }
-    } else {
-        cli.ok_or_else(|| "не найден Codex CLI".to_string())?
-    };
-    assert_version(&engine)?;
+    let engine = resolve_engine(executable)?;
 
     let temp = env::temp_dir().join(format!("yarpneuro-codex-{}", Uuid::new_v4().simple()));
     ensure_directory(&temp, true)?;
@@ -236,7 +185,8 @@ fn configure_with_engine(
         .and_then(Value::as_object)
         .ok_or_else(|| "Codex вернул настройки в неподдерживаемом формате".to_string())?;
 
-    let gateway_model_ids = fetch_gateway_model_ids(key)?;
+    let gateway_model_ids =
+        super::gateway::fetch_models(key).map_err(|error| error.message().to_string())?;
     let requested = latest_openai_models(&gateway_model_ids)?;
     let model = requested
         .iter()
@@ -273,138 +223,142 @@ fn configure_with_engine(
         Uuid::new_v4().simple()
     ));
     let (key_path, helper_path) = key_helper_paths(&credentials.root, KeyKind::Codex)?;
+    let mut paths = vec![
+        codex_home.join("config.toml"),
+        catalog_path.clone(),
+        key_path.clone(),
+        helper_path.clone(),
+    ];
+    paths.extend(image_skill_file_paths(codex_home));
     if !is_yarpneuro_config(config) {
-        let mut paths = vec![
-            codex_home.join("config.toml"),
-            catalog_path.clone(),
-            key_path.clone(),
-            helper_path.clone(),
-        ];
-        paths.extend(image_skill_file_paths(codex_home));
         backup_files(credentials, "codex", &paths)?;
     }
-    credentials.store(KeyKind::Codex, key)?;
-    write_private(
-        &catalog_path,
-        &serde_json::to_vec_pretty(&catalog)
-            .map_err(|_| "не удалось подготовить каталог моделей".to_string())?,
-    )?;
-
-    let auth_command;
-    let auth_args;
-    if cfg!(target_os = "windows") {
-        write_helper(
-            &helper_path,
-            "$ErrorActionPreference = 'Stop'\n$keyPath = Join-Path $PSScriptRoot 'chatgpt-gateway-key'\n[Console]::Out.Write([IO.File]::ReadAllText($keyPath))\n",
+    let roots = [codex_home.to_path_buf(), credentials.root.clone()];
+    with_rollback(credentials, &paths, &roots, || {
+        credentials.store(KeyKind::Codex, key)?;
+        write_private(
+            &catalog_path,
+            &serde_json::to_vec_pretty(&catalog)
+                .map_err(|_| "не удалось подготовить каталог моделей".to_string())?,
         )?;
-        let windows = env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-        auth_command = PathBuf::from(windows)
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe")
-            .to_string_lossy()
-            .into_owned();
-        auth_args = json!([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            helper_path
-        ]);
-    } else {
-        write_helper(
-            &helper_path,
-            "#!/bin/sh\nset +x\nexec /bin/cat \"$HOME/.yarpneuro-desktop/chatgpt-gateway-key\"\n",
-        )?;
-        auth_command = "/bin/cat".to_string();
-        auth_args = json!([key_path]);
-    }
-    let catalog_json_path = catalog_path.to_string_lossy().into_owned();
-    let edits = json!({"edits":[
-        {"keyPath":"model","mergeStrategy":"replace","value":model},
-        {"keyPath":"model_provider","mergeStrategy":"replace","value":"yarpneuro"},
-        {"keyPath":"model_catalog_json","mergeStrategy":"replace","value":catalog_json_path},
-        {"keyPath":"model_providers.yarpneuro","mergeStrategy":"replace","value":{
-            "name":"YarpNeuro",
-            "base_url":GATEWAY_BASE_URL,
-            "wire_api":"responses",
-            "auth":{"command":auth_command,"args":auth_args}
-        }}
-    ]});
-    let written = server.request("config/batchWrite", edits)?;
-    if written.get("status").and_then(Value::as_str) != Some("ok") {
-        return Err(
-            "Codex отказался сохранить настройки провайдера; проверьте политику организации".into(),
-        );
-    }
-    verify_provider(
-        &server.request("config/read", json!({}))?,
-        &model,
-        &catalog_path,
-        &auth_command,
-        &auth_args,
-    )?;
 
-    let available = ensure_image_skill(codex_home)?;
-    let skill_path = available.join("SKILL.md");
-    let builtin_path = codex_home
-        .join("skills")
-        .join(".system")
-        .join("imagegen")
-        .join("SKILL.md");
-    let enabled = server.request(
-        "skills/config/write",
-        json!({"path":skill_path,"enabled":true}),
-    )?;
-    if enabled.get("effectiveEnabled").and_then(Value::as_bool) != Some(true) {
-        return Err("не удалось включить навык генерации YarpNeuro".into());
-    }
-    let disabled = server.request(
-        "skills/config/write",
-        json!({"path":builtin_path,"enabled":false}),
-    )?;
-    if disabled.get("effectiveEnabled").and_then(Value::as_bool) != Some(false) {
-        return Err("не удалось отключить встроенный навык генерации изображений".into());
-    }
-    let route = server.request(
+        let auth_command;
+        let auth_args;
+        if cfg!(target_os = "windows") {
+            write_helper(
+                &helper_path,
+                "$ErrorActionPreference = 'Stop'\n$keyPath = Join-Path $PSScriptRoot 'chatgpt-gateway-key'\n[Console]::Out.Write([IO.File]::ReadAllText($keyPath))\n",
+            )?;
+            let windows = env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+            auth_command = PathBuf::from(windows)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+                .to_string_lossy()
+                .into_owned();
+            auth_args = json!([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                helper_path
+            ]);
+        } else {
+            write_helper(
+                &helper_path,
+                "#!/bin/sh\nset +x\nexec /bin/cat \"$HOME/.yarpneuro-desktop/chatgpt-gateway-key\"\n",
+            )?;
+            auth_command = "/bin/cat".to_string();
+            auth_args = json!([key_path]);
+        }
+        let catalog_json_path = catalog_path.to_string_lossy().into_owned();
+        let edits = json!({"edits":[
+            {"keyPath":"model","mergeStrategy":"replace","value":model},
+            {"keyPath":"model_provider","mergeStrategy":"replace","value":"yarpneuro"},
+            {"keyPath":"model_catalog_json","mergeStrategy":"replace","value":catalog_json_path},
+            {"keyPath":"model_providers.yarpneuro","mergeStrategy":"replace","value":{
+                "name":"YarpNeuro",
+                "base_url":GATEWAY_BASE_URL,
+                "wire_api":"responses",
+                "auth":{"command":auth_command,"args":auth_args}
+            }}
+        ]});
+        let written = server.request("config/batchWrite", edits)?;
+        if written.get("status").and_then(Value::as_str) != Some("ok") {
+            return Err(
+                "Codex отказался сохранить настройки провайдера; проверьте политику организации"
+                    .into(),
+            );
+        }
+        verify_provider(
+            &server.request("config/read", json!({}))?,
+            &model,
+            &catalog_path,
+            &auth_command,
+            &auth_args,
+        )?;
+
+        let available = ensure_image_skill(codex_home)?;
+        let skill_path = available.join("SKILL.md");
+        let builtin_path = codex_home
+            .join("skills")
+            .join(".system")
+            .join("imagegen")
+            .join("SKILL.md");
+        let enabled = server.request(
+            "skills/config/write",
+            json!({"path":skill_path,"enabled":true}),
+        )?;
+        if enabled.get("effectiveEnabled").and_then(Value::as_bool) != Some(true) {
+            return Err("не удалось включить навык генерации YarpNeuro".into());
+        }
+        let disabled = server.request(
+            "skills/config/write",
+            json!({"path":builtin_path,"enabled":false}),
+        )?;
+        if disabled.get("effectiveEnabled").and_then(Value::as_bool) != Some(false) {
+            return Err("не удалось отключить встроенный навык генерации изображений".into());
+        }
+        let route = server.request(
         "config/batchWrite",
         json!({"edits":[{"keyPath":"features.image_generation","mergeStrategy":"replace","value":false}]}),
     )?;
-    if route.get("status").and_then(Value::as_str) != Some("ok") {
-        return Err("не удалось отключить встроенную генерацию изображений".into());
-    }
-    drop(server);
+        if route.get("status").and_then(Value::as_str) != Some("ok") {
+            return Err("не удалось отключить встроенную генерацию изображений".into());
+        }
+        drop(server);
 
-    let mut verify = Server::start(engine, codex_home, check_work)?;
-    verify.initialize()?;
-    verify_provider(
-        &verify.request("config/read", json!({}))?,
-        &model,
-        &catalog_path,
-        &auth_command,
-        &auth_args,
-    )?;
-    let model_list = verify.request("model/list", json!({"limit":100}))?;
-    verify_models(&model_list, &available_models)?;
-    let image_config = verify.request("config/read", json!({}))?;
-    if image_config
-        .pointer("/config/features/image_generation")
-        .and_then(Value::as_bool)
-        != Some(false)
-    {
-        return Err("встроенная генерация изображений всё ещё включена".into());
-    }
-    let skills = verify.request(
-        "skills/list",
-        json!({"cwds":[check_work],"forceReload":true}),
-    )?;
-    verify_skills(&skills)?;
-    Ok("провайдер и навык генерации YarpNeuro проверены".into())
+        let mut verify = Server::start(engine, codex_home, check_work)?;
+        verify.initialize()?;
+        verify_provider(
+            &verify.request("config/read", json!({}))?,
+            &model,
+            &catalog_path,
+            &auth_command,
+            &auth_args,
+        )?;
+        let model_list = verify.request("model/list", json!({"limit":100}))?;
+        verify_models(&model_list, &available_models)?;
+        let image_config = verify.request("config/read", json!({}))?;
+        if image_config
+            .pointer("/config/features/image_generation")
+            .and_then(Value::as_bool)
+            != Some(false)
+        {
+            return Err("встроенная генерация изображений всё ещё включена".into());
+        }
+        let skills = verify.request(
+            "skills/list",
+            json!({"cwds":[check_work],"forceReload":true}),
+        )?;
+        verify_skills(&skills)?;
+        Ok("провайдер и навык генерации YarpNeuro проверены".into())
+    })
 }
 
-fn check_environment() -> Result<(), String> {
+pub(super) fn check_environment() -> Result<(), String> {
     for name in [
         "OPENAI_API_KEY",
         "CODEX_API_KEY",
@@ -420,7 +374,7 @@ fn check_environment() -> Result<(), String> {
     Ok(())
 }
 
-fn codex_home() -> Result<PathBuf, String> {
+pub(super) fn codex_home() -> Result<PathBuf, String> {
     let home = home_dir()?;
     let path = env::var_os("CODEX_HOME")
         .map(PathBuf::from)
@@ -500,10 +454,11 @@ fn windows_bundled_candidates() -> Result<Vec<PathBuf>, String> {
 }
 
 fn find_path_engine() -> Result<Option<Engine>, String> {
-    let Some(path_value) = env::var_os("PATH") else {
-        return Ok(None);
-    };
-    for directory in env::split_paths(&path_value) {
+    let mut directories: Vec<PathBuf> = env::var_os("PATH")
+        .map(|value| env::split_paths(&value).collect())
+        .unwrap_or_default();
+    directories.push(home_dir()?.join(".local").join("bin"));
+    for directory in directories {
         let names: &[&str] = if cfg!(target_os = "windows") {
             &["codex.exe", "codex.cmd", "codex.bat"]
         } else {
@@ -516,6 +471,58 @@ fn find_path_engine() -> Result<Option<Engine>, String> {
         }
     }
     Ok(None)
+}
+
+pub(super) fn check_engine(executable: Option<&str>) -> Result<(), String> {
+    resolve_engine(executable).map(|_| ())
+}
+
+pub(super) fn check_protocol(executable: Option<&str>) -> Result<(), String> {
+    let engine = resolve_engine(executable)?;
+    let temp = env::temp_dir().join(format!("yarpneuro-check-{}", Uuid::new_v4().simple()));
+    let home = temp.join("home");
+    let work = temp.join("work");
+    let result = (|| {
+        ensure_directory(&home, true)?;
+        ensure_directory(&work, true)?;
+        let mut server = Server::start(&engine, &home, &work)?;
+        server.initialize()?;
+        let config = server.request("config/read", json!({}))?;
+        if !config.get("config").is_some_and(Value::is_object) {
+            return Err("Codex вернул настройки в неподдерживаемом формате".into());
+        }
+        let catalog = read_bundled_catalog(&engine, &home, &work)?;
+        serde_json::from_slice::<Value>(&catalog)
+            .map_err(|_| "встроенный каталог моделей Codex повреждён".to_string())?;
+        Ok(())
+    })();
+    if temp.exists() && fs::remove_dir_all(&temp).is_err() && result.is_ok() {
+        return Err("не удалось удалить временный каталог проверки Codex".into());
+    }
+    result
+}
+
+fn resolve_engine(executable: Option<&str>) -> Result<Engine, String> {
+    if let Some(path) = executable {
+        let engine = existing_engine(PathBuf::from(path))
+            .ok_or_else(|| "указанный Codex не найден или не запускается".to_string())?;
+        assert_version(&engine)?;
+        return Ok(engine);
+    }
+    let candidates = [find_desktop_engine(), find_cli_engine().map(Some)];
+    let mut error = "компонент Codex не найден".to_string();
+    for candidate in candidates {
+        match candidate {
+            Ok(Some(engine)) => match assert_version(&engine) {
+                Ok(()) => return Ok(engine),
+                Err(reason) => error = reason,
+            },
+            Ok(None) => (),
+            Err(reason) if error == "компонент Codex не найден" => error = reason,
+            Err(_) => (),
+        }
+    }
+    Err(error)
 }
 
 fn existing_engine(path: PathBuf) -> Option<Engine> {
@@ -534,6 +541,9 @@ fn existing_engine(path: PathBuf) -> Option<Engine> {
 
 fn assert_version(engine: &Engine) -> Result<(), String> {
     let output = run_engine(engine, &["--version"], None, None)?;
+    if !output.status.success() {
+        return Err("не удалось проверить версию Codex".into());
+    }
     let mut text = String::from_utf8_lossy(&output.stdout).to_string();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     let mut words = text.split_whitespace();

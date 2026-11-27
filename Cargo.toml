@@ -13,6 +13,7 @@ reqwest = {
     features = ["blocking", "json", "rustls"],
 }
 tauri = "2"
+toml = "0.8"
 uuid = { version = "1", features = ["v4"] }
 
 [build-dependencies]
