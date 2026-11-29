@@ -18,6 +18,7 @@ use super::credentials::{
 };
 
 const GATEWAY_BASE_URL: &str = "https://neuro.tfcp.ru/v1";
+const CHATGPT_CODEX_ENGINE_NOT_FOUND: &str = "Совместимый компонент Codex для ChatGPT Desktop не найден. Обновите ChatGPT Desktop или укажите путь через YARPNEURO_CODEX_EXECUTABLE.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ModelType {
@@ -389,12 +390,14 @@ pub(super) fn codex_home() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn find_cli_engine() -> Result<Engine, String> {
+fn find_cli_engine() -> Result<Option<Engine>, String> {
     if let Some(path) = env::var_os("YARPNEURO_CODEX_CLI_EXECUTABLE") {
         let path = PathBuf::from(path);
-        return existing_engine(path).ok_or_else(|| "указанный Codex CLI не найден".into());
+        return existing_engine(path)
+            .map(Some)
+            .ok_or_else(|| "указанный Codex CLI не найден".into());
     }
-    find_path_engine()?.ok_or_else(|| "Codex CLI не найден в PATH; установите Codex CLI или задайте YARPNEURO_CODEX_CLI_EXECUTABLE".into())
+    find_path_engine()
 }
 
 fn find_desktop_engine() -> Result<Option<Engine>, String> {
@@ -497,7 +500,10 @@ fn resolve_cli_engine(executable: Option<&str>) -> Result<Engine, String> {
         existing_engine(PathBuf::from(path))
             .ok_or_else(|| "указанный Codex CLI не найден или не запускается".to_string())?
     } else {
-        find_cli_engine()?
+        find_cli_engine()?.ok_or_else(|| {
+            "Codex CLI не найден в PATH; установите Codex CLI или задайте YARPNEURO_CODEX_CLI_EXECUTABLE"
+                .to_string()
+        })?
     };
     assert_version(&engine)?;
     Ok(engine)
@@ -544,8 +550,8 @@ fn resolve_engine(executable: Option<&str>) -> Result<Engine, String> {
         assert_version(&engine)?;
         return Ok(engine);
     }
-    let candidates = [find_desktop_engine(), find_cli_engine().map(Some)];
-    let mut error = "компонент Codex не найден".to_string();
+    let candidates = [find_desktop_engine(), find_cli_engine()];
+    let mut error = CHATGPT_CODEX_ENGINE_NOT_FOUND.to_string();
     for candidate in candidates {
         match candidate {
             Ok(Some(engine)) => match assert_version(&engine) {
@@ -553,7 +559,7 @@ fn resolve_engine(executable: Option<&str>) -> Result<Engine, String> {
                 Err(reason) => error = reason,
             },
             Ok(None) => (),
-            Err(reason) if error == "компонент Codex не найден" => error = reason,
+            Err(reason) if error == CHATGPT_CODEX_ENGINE_NOT_FOUND => error = reason,
             Err(_) => (),
         }
     }

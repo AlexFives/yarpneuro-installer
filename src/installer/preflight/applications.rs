@@ -67,11 +67,11 @@ fn chatgpt_desktop_executable() -> Option<PathBuf> {
     ]);
     #[cfg(windows)]
     {
+        if let Some(application) = windows_chatgpt_application() {
+            paths.push(application.executable);
+        }
         if let Some(local) = env::var_os("LOCALAPPDATA") {
             paths.push(PathBuf::from(local).join("Programs/ChatGPT/ChatGPT.exe"));
-        }
-        if let Some(path) = windows_manifest_executable("ChatGPT", "OpenAI", r"^ChatGPT\.exe$") {
-            paths.push(path);
         }
     }
     #[cfg(not(windows))]
@@ -212,13 +212,74 @@ struct WindowsManifestApplication {
 }
 
 #[cfg(windows)]
-fn windows_manifest_application(
-    package_pattern: &str,
-    publisher_pattern: &str,
-    executable_pattern: &str,
-) -> Option<WindowsManifestApplication> {
+#[derive(Clone, Copy)]
+enum WindowsPackageSelector {
+    NameAndPublisher {
+        name_pattern: &'static str,
+        publisher_pattern: &'static str,
+    },
+    FamilyName(&'static str),
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct WindowsManifestQuery {
+    package: WindowsPackageSelector,
+    application_id_pattern: &'static str,
+    executable_pattern: &'static str,
+}
+
+#[cfg(windows)]
+const CHATGPT_DESKTOP_QUERY: WindowsManifestQuery = WindowsManifestQuery {
+    package: WindowsPackageSelector::NameAndPublisher {
+        name_pattern: "ChatGPT",
+        publisher_pattern: "OpenAI",
+    },
+    application_id_pattern: ".*",
+    executable_pattern: r"^ChatGPT\.exe$",
+};
+
+#[cfg(windows)]
+const CHATGPT_STORE_QUERY: WindowsManifestQuery = WindowsManifestQuery {
+    package: WindowsPackageSelector::FamilyName("OpenAI.Codex_2p2nqsd0c76g0"),
+    application_id_pattern: r"^App$",
+    executable_pattern: r"^.+\.exe$",
+};
+
+#[cfg(windows)]
+const CLAUDE_DESKTOP_QUERY: WindowsManifestQuery = WindowsManifestQuery {
+    package: WindowsPackageSelector::NameAndPublisher {
+        name_pattern: "^Claude$",
+        publisher_pattern: "Anthropic",
+    },
+    application_id_pattern: ".*",
+    executable_pattern: r"^Claude\.exe$",
+};
+
+#[cfg(windows)]
+fn windows_chatgpt_application() -> Option<WindowsManifestApplication> {
+    windows_manifest_application(CHATGPT_STORE_QUERY)
+        .or_else(|| windows_manifest_application(CHATGPT_DESKTOP_QUERY))
+}
+
+#[cfg(windows)]
+fn windows_manifest_application(query: WindowsManifestQuery) -> Option<WindowsManifestApplication> {
+    let package_filter = match query.package {
+        WindowsPackageSelector::NameAndPublisher {
+            name_pattern,
+            publisher_pattern,
+        } => format!(
+            "$_.Name -match '{name_pattern}' -and $_.Publisher -match '{publisher_pattern}'"
+        ),
+        WindowsPackageSelector::FamilyName(package_family_name) => {
+            format!("$_.PackageFamilyName -eq '{package_family_name}'")
+        }
+    };
     let script = format!(
-        "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false); try {{ $packages = @(Get-AppxPackage -ErrorAction Stop | Where-Object {{ $_.Name -match '{package_pattern}' -and $_.Publisher -match '{publisher_pattern}' }}); foreach ($package in $packages) {{ $manifestPath = Join-Path $package.InstallLocation 'AppxManifest.xml'; if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {{ continue }}; [xml]$manifest = Get-Content -LiteralPath $manifestPath -Raw; foreach ($application in $manifest.Package.Applications.Application) {{ $relative = [string]$application.Executable; if ($relative -and [IO.Path]::GetFileName($relative) -match '{executable_pattern}') {{ $candidate = Join-Path $package.InstallLocation $relative; if (Test-Path -LiteralPath $candidate -PathType Leaf) {{ $result = [pscustomobject]@{{ executable = $candidate; app_id = ($package.PackageFamilyName + '!' + $application.Id) }}; [Console]::Out.Write(($result | ConvertTo-Json -Compress)); exit 0 }} }} }} }}; exit 1 }} catch {{ exit 2 }}"
+        "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false); try {{ $packages = @(Get-AppxPackage -ErrorAction Stop | Where-Object {{ {package_filter} }}); foreach ($package in $packages) {{ $manifestPath = Join-Path $package.InstallLocation 'AppxManifest.xml'; if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {{ continue }}; [xml]$manifest = Get-Content -LiteralPath $manifestPath -Raw; foreach ($application in $manifest.Package.Applications.Application) {{ $relative = [string]$application.Executable; if ($relative -and $application.Id -match '{application_id_pattern}' -and [IO.Path]::GetFileName($relative) -match '{executable_pattern}') {{ $candidate = Join-Path $package.InstallLocation $relative; if (Test-Path -LiteralPath $candidate -PathType Leaf) {{ $result = [pscustomobject]@{{ executable = $candidate; app_id = ($package.PackageFamilyName + '!' + $application.Id) }}; [Console]::Out.Write(($result | ConvertTo-Json -Compress)); exit 0 }} }} }} }}; exit 1 }} catch {{ exit 2 }}",
+        package_filter = package_filter,
+        application_id_pattern = query.application_id_pattern,
+        executable_pattern = query.executable_pattern
     );
     let mut command = Command::new("powershell.exe");
     credentials::suppress_console_window(&mut command);
@@ -237,23 +298,11 @@ fn windows_manifest_application(
 }
 
 #[cfg(windows)]
-fn windows_manifest_executable(
-    package_pattern: &str,
-    publisher_pattern: &str,
-    executable_pattern: &str,
-) -> Option<PathBuf> {
-    windows_manifest_application(package_pattern, publisher_pattern, executable_pattern)
-        .map(|application| application.executable)
-}
-
-#[cfg(windows)]
 pub(super) fn desktop_app_id(target: Target) -> Option<String> {
     let application = match target {
-        Target::Codex => windows_manifest_application("ChatGPT", "OpenAI", r"^ChatGPT\.exe$"),
+        Target::Codex => windows_chatgpt_application(),
         Target::CodexCli => None,
-        Target::ClaudeDesktop => {
-            windows_manifest_application("^Claude$", "Anthropic", r"^Claude\.exe$")
-        }
+        Target::ClaudeDesktop => windows_manifest_application(CLAUDE_DESKTOP_QUERY),
         Target::ClaudeCode => None,
     }?;
     Some(application.app_id)
