@@ -186,7 +186,8 @@ fn desktop_candidates() -> Result<Vec<PathBuf>, String> {
                 local.join("Claude/Claude.exe"),
             ]);
         }
-        if let Some(path) = windows_manifest_executable("^Claude$", "Anthropic", r"^Claude\.exe$") {
+        if let Some(application) = windows_manifest_application(CLAUDE_DESKTOP_QUERY) {
+            let path = application.executable;
             paths.push(path);
         }
     }
