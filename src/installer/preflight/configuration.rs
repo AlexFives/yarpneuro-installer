@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 fn target_dir(target: Target) -> Result<PathBuf, String> {
     match target {
-        Target::Codex => codex::codex_home(),
+        Target::Codex | Target::CodexCli => codex::codex_home(),
         Target::ClaudeDesktop => Ok(claude_desktop::app_config_dir()?.join("Claude-3p")),
         Target::ClaudeCode => claude_code::config_dir(),
     }
@@ -22,7 +22,7 @@ pub(super) fn check_configuration(target: Target) -> Result<(), String> {
     let dir = target_dir(target)?;
     credentials::refuse_symlink(&dir)?;
     match target {
-        Target::Codex => {
+        Target::Codex | Target::CodexCli => {
             let path = dir.join("config.toml");
             credentials::refuse_symlink(&path)?;
             if path.exists() {
@@ -81,13 +81,13 @@ pub(super) fn check_configuration(target: Target) -> Result<(), String> {
 pub(super) fn check_access(target: Target, action: Action) -> Result<(), String> {
     let root = credentials::home_dir()?.join(".yarpneuro-desktop");
     let kind = match target {
-        Target::Codex => credentials::KeyKind::Codex,
+        Target::Codex | Target::CodexCli => credentials::KeyKind::Codex,
         Target::ClaudeDesktop => credentials::KeyKind::ClaudeDesktop,
         Target::ClaudeCode => credentials::KeyKind::ClaudeCode,
     };
     let (key, helper) = credentials::key_helper_paths(&root, kind)?;
     let backup_name = match target {
-        Target::Codex => "codex",
+        Target::Codex | Target::CodexCli => "codex",
         Target::ClaudeDesktop => "claude-desktop",
         Target::ClaudeCode => "claude-code",
     };
@@ -102,7 +102,7 @@ pub(super) fn check_access(target: Target, action: Action) -> Result<(), String>
         }
         let target_root = target_dir(target)?;
         let paths: &[&str] = match target {
-            Target::Codex => &[
+            Target::Codex | Target::CodexCli => &[
                 "config.toml",
                 "auth.json",
                 "skills/yarpneuro-imagegen/SKILL.md",
@@ -151,7 +151,7 @@ pub(super) fn check_backup(target: Target) -> Result<(), String> {
         root: credentials::home_dir()?.join(".yarpneuro-desktop"),
     };
     let name = match target {
-        Target::Codex => "codex",
+        Target::Codex | Target::CodexCli => "codex",
         Target::ClaudeDesktop => "claude-desktop",
         Target::ClaudeCode => "claude-code",
     };
@@ -163,7 +163,7 @@ pub(super) fn check_models(target: Target, key: Option<&str>) -> Result<(), Stri
     let key = key.ok_or_else(|| "API-ключ не указан.".to_string())?;
     let models = gateway::fetch_models(key).map_err(|error| error.message().to_string())?;
     match target {
-        Target::Codex => codex::latest_openai_models(&models).map(|_| ()),
+        Target::Codex | Target::CodexCli => codex::latest_openai_models(&models).map(|_| ()),
         Target::ClaudeDesktop | Target::ClaudeCode => {
             let missing: Vec<_> = CLAUDE_MODELS
                 .iter()

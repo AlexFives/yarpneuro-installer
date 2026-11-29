@@ -1,10 +1,8 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
-use std::{
-    env, fs,
-    path::PathBuf,
-    process::{Command, Stdio},
-};
+#[cfg(windows)]
+use std::process::{Command, Stdio};
+use std::{env, fs, path::PathBuf};
 
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -311,46 +309,7 @@ pub(super) fn app_config_dir() -> Result<PathBuf, String> {
 }
 
 pub(super) fn ensure_closed() -> Result<(), String> {
-    #[cfg(unix)]
-    for name in ["Claude", "claude-desktop"] {
-        let status = Command::new("pgrep")
-            .args(["-x", name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|_| "не удалось проверить, закрыт ли Claude Desktop".to_string())?;
-        match status.code() {
-            Some(0) => {
-                return Err(
-                    "полностью закройте Claude Desktop, включая значок в системном трее".into(),
-                );
-            }
-            Some(1) => (),
-            _ => return Err("не удалось проверить процессы Claude Desktop".into()),
-        }
-    }
-    #[cfg(windows)]
-    for name in ["Claude.exe", "claude-desktop.exe"] {
-        let mut command = Command::new("tasklist.exe");
-        suppress_console_window(&mut command);
-        let output = command
-            .args(["/FI", &format!("IMAGENAME eq {name}"), "/FO", "CSV", "/NH"])
-            .output()
-            .map_err(|_| "не удалось проверить, закрыт ли Claude Desktop".to_string())?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        if !output.status.success() {
-            return Err("не удалось проверить процессы Claude Desktop".into());
-        }
-        if text
-            .lines()
-            .any(|line| line.starts_with(&format!("\"{name}\"")))
-        {
-            return Err(
-                "полностью закройте Claude Desktop, включая значок в системном трее".into(),
-            );
-        }
-    }
-    Ok(())
+    super::preflight::check_application_closed(super::preflight::Target::ClaudeDesktop)
 }
 
 pub(super) fn check_policy() -> Result<(), String> {

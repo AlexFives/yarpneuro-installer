@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub enum Target {
     Codex,
+    CodexCli,
     ClaudeDesktop,
     ClaudeCode,
 }
@@ -60,6 +61,7 @@ pub struct CheckResult {
     pub solution: Option<String>,
     links: Vec<HelpLink>,
     allow_executable: bool,
+    allow_close: bool,
 }
 
 const CHATGPT_URL: &str = "https://chatgpt.com/download/";
@@ -97,7 +99,7 @@ pub fn list_checks(target: Target, action: Action) -> Vec<CheckSpec> {
         if target != Target::ClaudeDesktop {
             add(CheckId::Environment, "Окружение приложения");
         }
-        if target == Target::Codex {
+        if matches!(target, Target::Codex | Target::CodexCli) {
             add(CheckId::Protocol, "Интерфейс настройки Codex");
         }
         add(CheckId::Configuration, "Текущая конфигурация");
@@ -128,6 +130,7 @@ pub fn run_check(
             "Вернитесь назад и повторите выбор приложения.",
             vec![],
             false,
+            false,
         );
     }
     let result = match id {
@@ -136,14 +139,20 @@ pub fn run_check(
         CheckId::Policy => match target {
             Target::ClaudeDesktop => check_desktop_policy(),
             Target::ClaudeCode => check_claude_code_policy(),
-            Target::Codex => Ok(()),
+            Target::Codex | Target::CodexCli => Ok(()),
         },
         CheckId::Environment => match target {
-            Target::Codex => codex::check_environment(),
+            Target::Codex | Target::CodexCli => codex::check_environment(),
             Target::ClaudeCode => claude_code::check_environment(),
             Target::ClaudeDesktop => Ok(()),
         },
-        CheckId::Protocol => codex::check_protocol(executable),
+        CheckId::Protocol => match target {
+            Target::Codex => codex::check_protocol(executable),
+            Target::CodexCli => codex::check_cli_protocol(executable),
+            Target::ClaudeDesktop | Target::ClaudeCode => {
+                Err("Проверка протокола Codex недоступна для выбранного приложения.".into())
+            }
+        },
         CheckId::Configuration => check_configuration(target),
         CheckId::Access => check_access(target, action),
         CheckId::Models => check_models(target, key),
@@ -157,9 +166,22 @@ pub fn run_check(
             solution: None,
             links: vec![],
             allow_executable: false,
+            allow_close: false,
         },
         Err(message) => {
+            let allow_close = id == CheckId::Closed && message.contains("запущен");
             let solution = match id {
+                CheckId::Installed
+                    if target == Target::Codex && message == "ChatGPT Desktop не найден." =>
+                {
+                    "Установите ChatGPT Desktop по ссылке и повторите проверку."
+                }
+                CheckId::Installed if target == Target::Codex => {
+                    "Установите ChatGPT Desktop. Если приложение установлено, но не найден компонент Codex, укажите путь к нему и повторите проверки."
+                }
+                CheckId::Installed if target == Target::CodexCli => {
+                    "Установите Codex CLI или укажите путь к его исполняемому файлу и повторите проверки."
+                }
                 CheckId::Installed => {
                     "Установите или обновите приложение. Если оно уже установлено, укажите путь к исполняемому файлу и повторите проверки."
                 }
@@ -167,10 +189,13 @@ pub fn run_check(
                     "Проверьте доступность системного средства просмотра процессов и перезапустите установщик."
                 }
                 CheckId::Closed if target == Target::Codex => {
-                    "Закройте ChatGPT Desktop, включая трей, и завершите процессы Codex, затем повторите проверку."
+                    "Нажмите «Закрыть приложение», чтобы завершить ChatGPT и связанные процессы Codex, затем повторите проверку."
+                }
+                CheckId::Closed if target == Target::CodexCli => {
+                    "Нажмите «Закрыть приложение», чтобы завершить Codex CLI и ChatGPT, использующие общие настройки, затем повторите проверку."
                 }
                 CheckId::Closed => {
-                    "Полностью закройте приложение, включая значок в трее, и повторите проверки."
+                    "Нажмите «Закрыть приложение», чтобы завершить Claude Desktop и связанные фоновые процессы, затем повторите проверку."
                 }
                 CheckId::Policy => {
                     "Проверьте конфигурацию приложения или обратитесь к администратору. При управляемом профиле настройте его вручную."
@@ -200,7 +225,53 @@ pub fn run_check(
             } else {
                 vec![]
             };
-            failure(message, solution, links, id == CheckId::Installed)
+            failure(
+                message,
+                solution,
+                links,
+                id == CheckId::Installed
+                    && (target != Target::Codex
+                        || applications::desktop_executable(Target::Codex).is_some()),
+                allow_close,
+            )
+        }
+    }
+}
+
+pub fn close_application(target: Target) -> Result<(), String> {
+    processes::close_application(target)
+}
+
+pub fn check_application_closed(target: Target) -> Result<(), String> {
+    check_closed(target)
+}
+
+pub fn resolve_desktop_executable(target: Target) -> Option<std::path::PathBuf> {
+    applications::desktop_executable(target)
+}
+
+pub(super) fn chatgpt_desktop_is_installed() -> bool {
+    applications::desktop_executable(Target::Codex).is_some()
+}
+
+#[cfg(windows)]
+pub fn resolve_desktop_app_id(target: Target) -> Option<String> {
+    applications::desktop_app_id(target)
+}
+
+pub fn resolve_cli_executable(
+    target: Target,
+    executable: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    match target {
+        Target::CodexCli => codex::resolve_cli_engine_path(executable),
+        Target::Codex => Err("У выбранного приложения нет интерфейса командной строки.".into()),
+        Target::ClaudeCode => applications::cli_candidates(executable)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "Claude Code CLI не найден.".into()),
+        Target::ClaudeDesktop => {
+            Err("У выбранного приложения нет интерфейса командной строки.".into())
         }
     }
 }
@@ -229,6 +300,7 @@ fn failure(
     solution: &str,
     links: Vec<HelpLink>,
     allow_executable: bool,
+    allow_close: bool,
 ) -> CheckResult {
     CheckResult {
         success: false,
@@ -236,21 +308,20 @@ fn failure(
         solution: Some(solution.into()),
         links,
         allow_executable,
+        allow_close,
     }
 }
 
 fn install_links(target: Target) -> Vec<HelpLink> {
     match target {
-        Target::Codex => vec![
-            HelpLink {
-                label: "Установить ChatGPT Desktop",
-                url: CHATGPT_URL,
-            },
-            HelpLink {
-                label: "Установить Codex CLI",
-                url: CODEX_URL,
-            },
-        ],
+        Target::Codex => vec![HelpLink {
+            label: "Установить ChatGPT Desktop",
+            url: CHATGPT_URL,
+        }],
+        Target::CodexCli => vec![HelpLink {
+            label: "Установить Codex CLI",
+            url: CODEX_URL,
+        }],
         Target::ClaudeDesktop => vec![HelpLink {
             label: "Установить Claude Desktop",
             url: if cfg!(target_os = "linux") {

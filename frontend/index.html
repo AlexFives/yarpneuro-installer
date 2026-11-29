@@ -46,7 +46,8 @@
         <h1 id="target-title">Выберите приложение</h1>
         <p id="target-intro" class="intro"></p>
         <fieldset class="target-list" aria-label="Выберите приложение">
-          <label class="target-card"><span class="target-copy"><span class="target-name">ChatGPT / Codex</span><span class="target-detail">Общие настройки локального Codex и Codex CLI</span></span><input type="radio" name="target" value="codex" /></label>
+          <label class="target-card"><span class="target-copy"><span class="target-name">ChatGPT Desktop</span><span class="target-detail">Локальный Codex в настольном приложении</span></span><input type="radio" name="target" value="codex" /></label>
+          <label class="target-card"><span class="target-copy"><span class="target-name">Codex CLI</span><span class="target-detail">Команда Codex для работы в терминале</span></span><input type="radio" name="target" value="codexCli" /></label>
           <label class="target-card"><span class="target-copy"><span class="target-name">Claude Desktop</span><span class="target-detail">Настольное приложение</span></span><input type="radio" name="target" value="claudeDesktop" /></label>
           <label class="target-card"><span class="target-copy"><span class="target-name">Claude Code CLI</span><span class="target-detail">Приложение для терминала</span></span><input type="radio" name="target" value="claudeCode" /></label>
         </fieldset>
@@ -76,6 +77,11 @@
         <div class="done-mark" aria-hidden="true">✓</div>
         <h1 id="done-title">Готово</h1>
         <p id="done-message" class="intro"></p>
+        <label id="launch-option" class="launch-option" hidden>
+          <input id="launch-app" type="checkbox" />
+          <span>Запустить приложение</span>
+        </label>
+        <p id="launch-status" class="status" role="status" aria-live="polite"></p>
         <div class="actions"><button id="finish" class="primary-button" type="button">Завершить</button></div>
       </section>
     </main>

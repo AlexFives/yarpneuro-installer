@@ -67,6 +67,8 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 3px solid 
 .working { padding: 70px 0; text-align: center; }
 .working h1 { margin-top: 20px; font-size: 22px; }
 .done-mark { display: grid; width: 48px; height: 48px; margin: 44px 0 20px; place-items: center; border-radius: 50%; background: #e4f5ef; color: #14805d; font-size: 28px; }
+.launch-option { display: flex; align-items: center; gap: 10px; margin-top: 24px; color: #31514b; font-size: 14px; font-weight: 600; cursor: pointer; }
+.launch-option input { width: 18px; height: 18px; margin: 0; accent-color: #147c70; cursor: pointer; }
 .confirmation-dialog { width: min(460px, calc(100vw - 32px)); padding: 24px; border: 1px solid #dce6e3; border-radius: 14px; color: #17211f; background: white; box-shadow: 0 18px 60px rgb(23 33 31 / 20%); }
 .confirmation-dialog::backdrop { background: rgb(23 33 31 / 36%); }
 .confirmation-dialog h2 { margin: 0; font-size: 19px; line-height: 1.35; }

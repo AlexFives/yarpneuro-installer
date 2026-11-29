@@ -54,10 +54,26 @@ async fn run_check(
     .map_err(|_| "Не удалось выполнить проверку.".to_string())
 }
 
+#[tauri::command]
+async fn close_application(target: Target) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || installer::close_application(target))
+        .await
+        .map_err(|_| "Не удалось закрыть приложение.".to_string())?
+}
+
+#[tauri::command]
+fn launch_application(target: Target, executable: Option<String>) -> Result<(), String> {
+    installer::launch_application(target, executable.as_deref())
+}
+
 fn selection(target: Target) -> TargetSelection {
     match target {
         Target::Codex => TargetSelection {
             chatgpt_desktop: true,
+            ..Default::default()
+        },
+        Target::CodexCli => TargetSelection {
+            codex_cli: true,
             ..Default::default()
         },
         Target::ClaudeDesktop => TargetSelection {
@@ -151,6 +167,8 @@ fn main() -> tauri::Result<()> {
             validate_api_key,
             list_checks,
             run_check,
+            close_application,
+            launch_application,
             configure_installer,
             restore_configuration,
             open_help_link

@@ -13,7 +13,12 @@ fn managed_policy_detects_provider_overrides_without_blocking_unrelated_settings
 
 #[test]
 fn restore_checks_do_not_require_an_installed_client_or_a_key() {
-    for target in [Target::Codex, Target::ClaudeDesktop, Target::ClaudeCode] {
+    for target in [
+        Target::Codex,
+        Target::CodexCli,
+        Target::ClaudeDesktop,
+        Target::ClaudeCode,
+    ] {
         let ids: Vec<_> = list_checks(target, Action::Restore)
             .into_iter()
             .map(|check| check.id)

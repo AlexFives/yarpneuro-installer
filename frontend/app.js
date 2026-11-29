@@ -9,6 +9,9 @@ const checksList = document.querySelector("#checks-list");
 const checksStatus = document.querySelector("#checks-status");
 const confirmation = document.querySelector("#confirmation-dialog");
 const errorDialog = document.querySelector("#error-dialog");
+const launchOption = document.querySelector("#launch-option");
+const launchCheckbox = document.querySelector("#launch-app");
+const launchStatus = document.querySelector("#launch-status");
 
 let mode = "install";
 let selectedTarget = "";
@@ -110,6 +113,34 @@ function renderCheck(item, state, result = {}) {
     apply.addEventListener("click", () => { executable = input.value.trim(); startChecks(); });
     field.append(label, input, apply);
     detail.append(field);
+  }
+  if (result.allowClose) {
+    const closeButton = document.createElement("button");
+    closeButton.type = "button";
+    closeButton.className = "secondary-button";
+    closeButton.textContent = "Закрыть приложение";
+    const closeStatus = document.createElement("p");
+    closeStatus.className = "status";
+    closeStatus.setAttribute("role", "status");
+    closeButton.addEventListener("click", async () => {
+      const generation = checkingGeneration;
+      closeButton.disabled = true;
+      closeStatus.classList.add("status--running");
+      const spinner = document.createElement("span");
+      spinner.className = "spinner";
+      spinner.setAttribute("aria-hidden", "true");
+      closeStatus.replaceChildren(spinner, document.createTextNode(" Закрываем приложение…"));
+      try {
+        await invoke("close_application", {target: selectedTarget});
+        if (generation === checkingGeneration) await startChecks();
+      } catch (error) {
+        if (generation !== checkingGeneration) return;
+        closeStatus.classList.remove("status--running");
+        closeStatus.textContent = typeof error === "string" ? error : (error.message || "Не удалось закрыть приложение.");
+        closeButton.disabled = false;
+      }
+    });
+    detail.append(closeButton, closeStatus);
   }
 }
 
@@ -217,7 +248,7 @@ operationButton.addEventListener("click", () => {
   document.querySelector("#confirmation-title").textContent = mode === "restore" ? "Восстановить конфигурацию?" : "Установить конфигурацию?";
   document.querySelector("#confirmation-message").textContent = mode === "restore"
     ? "Файлы будут возвращены к состоянию на момент резервного копирования. Изменения, внесённые после него, могут быть потеряны."
-    : `Настройки выбранного приложения будут изменены. При первом подключении прежняя конфигурация сохраняется для восстановления.${selectedTarget === "codex" ? " ChatGPT Desktop и Codex CLI используют общие настройки; обычный Chat и облачный Work не переключаются." : ""}`;
+    : `Настройки выбранного приложения будут изменены. При первом подключении прежняя конфигурация сохраняется для восстановления.${selectedTarget === "codex" || selectedTarget === "codexCli" ? " ChatGPT Desktop и Codex CLI используют общие настройки; обычный Chat и облачный Work не переключаются." : ""}`;
   document.querySelector("#confirm-action").textContent = mode === "restore" ? "Восстановить" : "Установить";
   confirmation.showModal();
 });
@@ -247,6 +278,11 @@ document.querySelector("#confirm-action").addEventListener("click", async () => 
     const failure = report.items?.find(item => !item.success);
     if (failure || !report.items?.length) throw new Error(failure?.message ?? "Установщик не вернул результат.");
     document.querySelector("#done-message").textContent = report.items[0].message;
+    launchCheckbox.checked = false;
+    launchCheckbox.disabled = false;
+    launchOption.hidden = mode !== "install";
+    launchStatus.replaceChildren();
+    launchStatus.classList.remove("status--running");
     showScreen("done");
   } catch (error) {
     document.querySelector("#operation-error").textContent = typeof error === "string" ? error : (error.message || "Не удалось выполнить действие.");
@@ -261,11 +297,35 @@ document.querySelector("#confirm-action").addEventListener("click", async () => 
 });
 document.querySelector("#error-ok").addEventListener("click", () => { errorDialog.close(); startChecks(); });
 errorDialog.addEventListener("cancel", event => event.preventDefault());
-document.querySelector("#finish").addEventListener("click", () => {
+document.querySelector("#finish").addEventListener("click", async event => {
+  const finishButton = event.currentTarget;
+  if (mode === "install" && launchCheckbox.checked) {
+    finishButton.disabled = true;
+    launchCheckbox.disabled = true;
+    launchStatus.classList.add("status--running");
+    const spinner = document.createElement("span");
+    spinner.className = "spinner";
+    spinner.setAttribute("aria-hidden", "true");
+    launchStatus.replaceChildren(spinner, document.createTextNode(" Запускаем приложение…"));
+    try {
+      await invoke("launch_application", {target: selectedTarget, executable: executable || null});
+    } catch (error) {
+      launchStatus.classList.remove("status--running");
+      launchStatus.textContent = typeof error === "string" ? error : (error.message || "Не удалось запустить приложение.");
+      launchCheckbox.disabled = false;
+      finishButton.disabled = false;
+      return;
+    }
+  }
   checkingGeneration++;
   keyInput.value = "";
   keyStatus.textContent = "";
   setKeyState();
+  launchCheckbox.checked = false;
+  launchCheckbox.disabled = false;
+  launchStatus.replaceChildren();
+  launchStatus.classList.remove("status--running");
+  finishButton.disabled = false;
   showScreen("welcome");
 });
 setKeyState();

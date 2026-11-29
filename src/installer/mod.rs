@@ -3,6 +3,7 @@ mod claude_desktop;
 mod codex;
 mod credentials;
 mod gateway;
+mod launch;
 mod preflight;
 
 pub use gateway::GatewayError;
@@ -10,6 +11,14 @@ pub use preflight::{
     Action, CheckId, CheckResult, CheckSpec, Target, allowed_help_url, list_checks, run_check,
     validate_all,
 };
+
+pub fn close_application(target: Target) -> Result<(), String> {
+    preflight::close_application(target)
+}
+
+pub fn launch_application(target: Target, executable: Option<&str>) -> Result<(), String> {
+    launch::launch_application(target, executable)
+}
 
 const CLAUDE_MODELS: [&str; 3] = [
     "anthropic/claude-opus-5-5",

@@ -9,7 +9,13 @@ use std::{
 
 pub(super) fn check_installed(target: Target, executable: Option<&str>) -> Result<(), String> {
     match target {
-        Target::Codex => codex::check_engine(executable),
+        Target::Codex => {
+            if chatgpt_desktop_executable().is_none() {
+                return Err("ChatGPT Desktop не найден.".into());
+            }
+            codex::check_engine(executable)
+        }
+        Target::CodexCli => codex::check_cli_engine(executable),
         Target::ClaudeCode => {
             let candidates = cli_candidates(executable)?;
             let mut error = "Claude Code CLI не найден.".to_string();
@@ -25,23 +31,59 @@ pub(super) fn check_installed(target: Target, executable: Option<&str>) -> Resul
             if let Some(path) = executable {
                 return validate_executable(Path::new(path));
             }
-            #[cfg(windows)]
-            if desktop_package_present() {
-                return Ok(());
-            }
-            if desktop_candidates()?
-                .iter()
-                .any(|path| validate_executable(path).is_ok())
-            {
-                Ok(())
-            } else {
-                Err("Claude Desktop не найден.".into())
-            }
+            desktop_executable(Target::ClaudeDesktop)
+                .map(|_| ())
+                .ok_or_else(|| "Claude Desktop не найден.".into())
         }
     }
 }
 
-fn cli_candidates(explicit: Option<&str>) -> Result<Vec<PathBuf>, String> {
+pub(super) fn desktop_executable(target: Target) -> Option<PathBuf> {
+    let candidates = match target {
+        Target::Codex => return chatgpt_desktop_executable(),
+        Target::CodexCli => return None,
+        Target::ClaudeDesktop => desktop_candidates().ok()?,
+        Target::ClaudeCode => return None,
+    };
+    candidates
+        .into_iter()
+        .find(|path| validate_executable(path).is_ok())
+}
+
+fn chatgpt_desktop_executable() -> Option<PathBuf> {
+    #[cfg(not(windows))]
+    let home = credentials::home_dir().ok()?;
+    let mut paths = Vec::new();
+    #[cfg(target_os = "macos")]
+    paths.extend([
+        PathBuf::from("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"),
+        home.join("Applications/ChatGPT.app/Contents/MacOS/ChatGPT"),
+    ]);
+    #[cfg(target_os = "linux")]
+    paths.extend([
+        PathBuf::from("/opt/chatgpt/chatgpt"),
+        PathBuf::from("/usr/bin/chatgpt"),
+        home.join(".local/bin/chatgpt"),
+    ]);
+    #[cfg(windows)]
+    {
+        if let Some(local) = env::var_os("LOCALAPPDATA") {
+            paths.push(PathBuf::from(local).join("Programs/ChatGPT/ChatGPT.exe"));
+        }
+        if let Some(path) = windows_manifest_executable("ChatGPT", "OpenAI", r"^ChatGPT\.exe$") {
+            paths.push(path);
+        }
+    }
+    #[cfg(not(windows))]
+    if let Some(path) = resolve_executable(None, &["ChatGPT", "chatgpt"]) {
+        paths.push(path);
+    }
+    paths
+        .into_iter()
+        .find(|path| validate_executable(path).is_ok())
+}
+
+pub(super) fn cli_candidates(explicit: Option<&str>) -> Result<Vec<PathBuf>, String> {
     if let Some(path) = explicit {
         let path = PathBuf::from(path);
         validate_executable(&path)?;
@@ -117,14 +159,6 @@ fn check_claude_cli(path: &Path) -> Result<(), String> {
     }
 }
 
-#[cfg(windows)]
-fn desktop_package_present() -> bool {
-    let mut command = Command::new("powershell.exe");
-    credentials::suppress_console_window(&mut command);
-    command.args(["-NoProfile", "-NonInteractive", "-Command", "if (@(Get-AppxPackage -Name Claude -ErrorAction SilentlyContinue).Count -gt 0) { exit 0 } else { exit 1 }"])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
-}
-
 fn desktop_candidates() -> Result<Vec<PathBuf>, String> {
     let home = credentials::home_dir()?;
     let mut paths = Vec::new();
@@ -144,13 +178,17 @@ fn desktop_candidates() -> Result<Vec<PathBuf>, String> {
         ]);
     }
     #[cfg(windows)]
-    if let Some(local) = env::var_os("LOCALAPPDATA") {
-        let local = PathBuf::from(local);
-        paths.extend([
-            local.join("Programs/Claude/Claude.exe"),
-            local.join("Claude/Claude.exe"),
-            local.join("Microsoft/WindowsApps/Claude.exe"),
-        ]);
+    {
+        if let Some(local) = env::var_os("LOCALAPPDATA") {
+            let local = PathBuf::from(local);
+            paths.extend([
+                local.join("Programs/Claude/Claude.exe"),
+                local.join("Claude/Claude.exe"),
+            ]);
+        }
+        if let Some(path) = windows_manifest_executable("^Claude$", "Anthropic", r"^Claude\.exe$") {
+            paths.push(path);
+        }
     }
     if let Some(path) = resolve_executable(
         None,
@@ -166,6 +204,61 @@ fn desktop_candidates() -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
+#[cfg(windows)]
+#[derive(serde::Deserialize)]
+struct WindowsManifestApplication {
+    executable: PathBuf,
+    app_id: String,
+}
+
+#[cfg(windows)]
+fn windows_manifest_application(
+    package_pattern: &str,
+    publisher_pattern: &str,
+    executable_pattern: &str,
+) -> Option<WindowsManifestApplication> {
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false); try {{ $packages = @(Get-AppxPackage -ErrorAction Stop | Where-Object {{ $_.Name -match '{package_pattern}' -and $_.Publisher -match '{publisher_pattern}' }}); foreach ($package in $packages) {{ $manifestPath = Join-Path $package.InstallLocation 'AppxManifest.xml'; if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {{ continue }}; [xml]$manifest = Get-Content -LiteralPath $manifestPath -Raw; foreach ($application in $manifest.Package.Applications.Application) {{ $relative = [string]$application.Executable; if ($relative -and [IO.Path]::GetFileName($relative) -match '{executable_pattern}') {{ $candidate = Join-Path $package.InstallLocation $relative; if (Test-Path -LiteralPath $candidate -PathType Leaf) {{ $result = [pscustomobject]@{{ executable = $candidate; app_id = ($package.PackageFamilyName + '!' + $application.Id) }}; [Console]::Out.Write(($result | ConvertTo-Json -Compress)); exit 0 }} }} }} }}; exit 1 }} catch {{ exit 2 }}"
+    );
+    let mut command = Command::new("powershell.exe");
+    credentials::suppress_console_window(&mut command);
+    let output = command
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let application: WindowsManifestApplication = serde_json::from_slice(&output.stdout).ok()?;
+    validate_executable(&application.executable).ok()?;
+    Some(application)
+}
+
+#[cfg(windows)]
+fn windows_manifest_executable(
+    package_pattern: &str,
+    publisher_pattern: &str,
+    executable_pattern: &str,
+) -> Option<PathBuf> {
+    windows_manifest_application(package_pattern, publisher_pattern, executable_pattern)
+        .map(|application| application.executable)
+}
+
+#[cfg(windows)]
+pub(super) fn desktop_app_id(target: Target) -> Option<String> {
+    let application = match target {
+        Target::Codex => windows_manifest_application("ChatGPT", "OpenAI", r"^ChatGPT\.exe$"),
+        Target::CodexCli => None,
+        Target::ClaudeDesktop => {
+            windows_manifest_application("^Claude$", "Anthropic", r"^Claude\.exe$")
+        }
+        Target::ClaudeCode => None,
+    }?;
+    Some(application.app_id)
+}
+
 fn resolve_executable(explicit: Option<&str>, names: &[&str]) -> Option<PathBuf> {
     if let Some(path) = explicit {
         let path = PathBuf::from(path);
@@ -174,6 +267,14 @@ fn resolve_executable(explicit: Option<&str>, names: &[&str]) -> Option<PathBuf>
     let mut paths: Vec<PathBuf> = env::var_os("PATH")
         .map(|value| env::split_paths(&value).collect())
         .unwrap_or_default();
+    #[cfg(windows)]
+    paths.retain(|path| {
+        !path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .replace('/', "\\")
+            .ends_with("\\microsoft\\windowsapps")
+    });
     if let Ok(home) = credentials::home_dir() {
         paths.push(home.join(".local/bin"));
     }
@@ -217,7 +318,7 @@ pub(super) fn check_helpers(target: Target) -> Result<(), String> {
     {
         let root = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
         let helper = match target {
-            Target::Codex | Target::ClaudeDesktop => {
+            Target::Codex | Target::CodexCli | Target::ClaudeDesktop => {
                 root.join("System32/WindowsPowerShell/v1.0/powershell.exe")
             }
             Target::ClaudeCode => root.join("System32/cmd.exe"),

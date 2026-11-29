@@ -129,7 +129,7 @@ pub(super) fn latest_openai_models(model_ids: &[String]) -> Result<Vec<String>, 
 }
 
 pub fn configure(
-    _selection: super::TargetSelection,
+    selection: super::TargetSelection,
     credentials: &Credentials,
     key: &str,
     executable: Option<&str>,
@@ -141,7 +141,11 @@ pub fn configure(
         refuse_symlink(&codex_home.join(name))?;
     }
 
-    let engine = resolve_engine(executable)?;
+    let engine = if selection.codex_cli {
+        resolve_cli_engine(executable)?
+    } else {
+        resolve_engine(executable)?
+    };
 
     let temp = env::temp_dir().join(format!("yarpneuro-codex-{}", Uuid::new_v4().simple()));
     ensure_directory(&temp, true)?;
@@ -394,6 +398,9 @@ fn find_cli_engine() -> Result<Engine, String> {
 }
 
 fn find_desktop_engine() -> Result<Option<Engine>, String> {
+    if !super::preflight::chatgpt_desktop_is_installed() {
+        return Ok(None);
+    }
     if let Some(path) = env::var_os("YARPNEURO_CODEX_EXECUTABLE") {
         let engine = existing_engine(PathBuf::from(path))
             .ok_or_else(|| "указанный компонент Codex не найден".to_string())?;
@@ -477,21 +484,49 @@ pub(super) fn check_engine(executable: Option<&str>) -> Result<(), String> {
     resolve_engine(executable).map(|_| ())
 }
 
+pub(super) fn check_cli_engine(executable: Option<&str>) -> Result<(), String> {
+    resolve_cli_engine(executable).map(|_| ())
+}
+
+pub(super) fn resolve_cli_engine_path(executable: Option<&str>) -> Result<PathBuf, String> {
+    resolve_cli_engine(executable).map(|engine| engine.path)
+}
+
+fn resolve_cli_engine(executable: Option<&str>) -> Result<Engine, String> {
+    let engine = if let Some(path) = executable {
+        existing_engine(PathBuf::from(path))
+            .ok_or_else(|| "указанный Codex CLI не найден или не запускается".to_string())?
+    } else {
+        find_cli_engine()?
+    };
+    assert_version(&engine)?;
+    Ok(engine)
+}
+
 pub(super) fn check_protocol(executable: Option<&str>) -> Result<(), String> {
     let engine = resolve_engine(executable)?;
+    check_protocol_engine(&engine)
+}
+
+pub(super) fn check_cli_protocol(executable: Option<&str>) -> Result<(), String> {
+    let engine = resolve_cli_engine(executable)?;
+    check_protocol_engine(&engine)
+}
+
+fn check_protocol_engine(engine: &Engine) -> Result<(), String> {
     let temp = env::temp_dir().join(format!("yarpneuro-check-{}", Uuid::new_v4().simple()));
     let home = temp.join("home");
     let work = temp.join("work");
     let result = (|| {
         ensure_directory(&home, true)?;
         ensure_directory(&work, true)?;
-        let mut server = Server::start(&engine, &home, &work)?;
+        let mut server = Server::start(engine, &home, &work)?;
         server.initialize()?;
         let config = server.request("config/read", json!({}))?;
         if !config.get("config").is_some_and(Value::is_object) {
             return Err("Codex вернул настройки в неподдерживаемом формате".into());
         }
-        let catalog = read_bundled_catalog(&engine, &home, &work)?;
+        let catalog = read_bundled_catalog(engine, &home, &work)?;
         serde_json::from_slice::<Value>(&catalog)
             .map_err(|_| "встроенный каталог моделей Codex повреждён".to_string())?;
         Ok(())
